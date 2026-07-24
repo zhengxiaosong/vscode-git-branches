@@ -1,4 +1,6 @@
 import * as vscode from 'vscode';
+import * as fs from 'fs';
+import * as path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { BranchItem, HiddenRepos, RepoItem } from './branchTreeProvider';
@@ -1132,6 +1134,617 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
 </body></html>`;
 }
 
+// ---- Multi-file compare (Compare with Current) ----
+
+interface CompareHunk {
+    leftStart: number;
+    leftCount: number;
+    rightStart: number;
+    rightCount: number;
+    lines: { type: ' ' | '-' | '+'; text: string }[];
+}
+
+interface CompareFile {
+    status: string;   // single-letter git status
+    path: string;     // new path (right side / working tree)
+    oldPath?: string;
+    binary: boolean;
+    hunks: CompareHunk[];
+}
+
+// Parse a full unified diff (`git diff -M -U3 <left>`) into per-file hunk lists.
+function parseUnifiedDiff(stdout: string): Map<string, CompareFile> {
+    const files = new Map<string, CompareFile>();
+    const lines = stdout.split('\n');
+    let current: CompareFile | null = null;
+    let currentHunk: CompareHunk | null = null;
+
+    const hunkRe = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+    for (const raw of lines) {
+        if (raw.startsWith('diff --git')) {
+            // Reset; actual path comes from the `+++ ` line or rename-to.
+            current = null;
+            currentHunk = null;
+            continue;
+        }
+        if (raw.startsWith('rename from ') || raw.startsWith('rename to ')) {
+            continue;
+        }
+        if (raw.startsWith('--- ')) {
+            // e.g. "--- a/src/foo.ts"  or "--- /dev/null" (added file)
+            const m = raw.match(/^--- (?:a\/)?(.+)$/);
+            const p = m ? m[1] : '';
+            if (p && p !== '/dev/null') {
+                const existing = files.get(p);
+                current = existing ?? { status: 'M', path: p, binary: false, hunks: [] };
+                if (!existing) { files.set(p, current); }
+                currentHunk = null;
+            }
+            continue;
+        }
+        if (raw.startsWith('+++ ')) {
+            // e.g. "+++ b/src/foo.ts"  or "+++ /dev/null" (deleted file → use the --- path)
+            const m = raw.match(/^\+\+\+ (?:b\/)?(.+)$/);
+            const p = m ? m[1] : '';
+            if (p && p !== '/dev/null') {
+                const existing = files.get(p);
+                current = existing ?? { status: 'M', path: p, binary: false, hunks: [] };
+                if (!existing) { files.set(p, current); }
+                currentHunk = null;
+            }
+            continue;
+        }
+        if (raw.startsWith('Binary files')) {
+            if (current) { current.binary = true; }
+            continue;
+        }
+        if (raw.startsWith('\\ No newline')) { continue; }
+        if (raw.startsWith('index ') || raw.startsWith('similarity ') || raw.startsWith('dissimilarity ') || raw.startsWith('old mode') || raw.startsWith('new mode') || raw.startsWith('deleted file') || raw.startsWith('new file')) {
+            continue;
+        }
+
+        const hm = raw.match(hunkRe);
+        if (hm && current) {
+            const leftStart = parseInt(hm[1], 10);
+            const leftCount = hm[2] !== undefined ? parseInt(hm[2], 10) : 1;
+            const rightStart = parseInt(hm[3], 10);
+            const rightCount = hm[4] !== undefined ? parseInt(hm[4], 10) : 1;
+            currentHunk = { leftStart, leftCount, rightStart, rightCount, lines: [] };
+            current.hunks.push(currentHunk);
+            continue;
+        }
+
+        if (currentHunk) {
+            const t = raw.charAt(0);
+            if (t === '-' || t === '+' || t === ' ') {
+                currentHunk.lines.push({ type: t as ' ' | '-' | '+', text: raw.slice(1) });
+            }
+        }
+    }
+
+    return files;
+}
+
+function buildCompareHtml(
+    leftLabel: string,
+    rightLabel: string,
+    files: CompareFile[],
+    cspSource: string,
+): string {
+    const csp = `default-src 'none'; style-src ${cspSource} 'unsafe-inline'; script-src ${cspSource} 'unsafe-inline';`;
+    const filesJson = JSON.stringify(files).replace(/</g, '\\u003c');
+    const leftJson = JSON.stringify(leftLabel).replace(/</g, '\\u003c');
+    const rightJson = JSON.stringify(rightLabel).replace(/</g, '\\u003c');
+
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="${csp}">
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: var(--vscode-editor-font-family, 'SF Mono', Menlo, Consolas, monospace);
+    font-size: var(--vscode-editor-font-size, 13px);
+    color: var(--vscode-foreground);
+    background: var(--vscode-editor-background);
+    display: flex; flex-direction: column;
+  }
+  .toolbar {
+    position: sticky; top: 0; z-index: 20;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 6px 12px;
+    background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+    border-bottom: 1px solid var(--vscode-panel-border);
+    font-size: 12px;
+  }
+  .legend { display: inline-flex; align-items: center; gap: 6px; color: var(--vscode-descriptionForeground); }
+  .legend .l { color: #e06c75; font-weight: 700; }
+  .legend .r { color: #98c379; font-weight: 700; }
+  .grow { flex: 1 1 auto; }
+  .spacer { flex: 1 1 auto; }
+  .hint {
+    color: var(--vscode-descriptionForeground); font-size: 11px;
+    border: 1px solid var(--vscode-panel-border); border-radius: 4px;
+    padding: 2px 8px; white-space: nowrap;
+  }
+  .hint b { color: var(--vscode-foreground); }
+  .filelist {
+    position: sticky; top: 37px; z-index: 19;
+    display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+    padding: 5px 12px;
+    background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+    border-bottom: 1px solid var(--vscode-panel-border);
+  }
+  .filelist .fcount { color: var(--vscode-descriptionForeground); font-size: 11px; margin-right: 4px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 1px 8px; border-radius: 999px; cursor: pointer;
+    border: 1px solid var(--vscode-panel-border);
+    font-size: 11px; background: var(--vscode-editor-background); color: var(--vscode-foreground);
+    max-width: 280px;
+  }
+  .chip:hover { background: var(--vscode-list-hoverBackground); }
+  .chip .st { font-weight: 700; }
+  .chip .st.A { color: #98c379; }
+  .chip .st.M { color: #e5c07b; }
+  .chip .st.D { color: #e06c75; }
+  .chip .st.R { color: #c678dd; }
+  .chip .p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .scroll { flex: 1 1 auto; overflow: auto; }
+  .file {
+    border-bottom: 8px solid var(--vscode-panel-border, #333);
+  }
+  .file-head {
+    position: sticky; top: 0; z-index: 10;
+    display: flex; align-items: center; gap: 8px;
+    padding: 5px 12px;
+    background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+    border-top: 1px solid var(--vscode-panel-border);
+    border-bottom: 1px solid var(--vscode-panel-border);
+  }
+  .file-head .status {
+    flex: 0 0 auto; font-weight: 700; font-size: 11px;
+    border-radius: 3px; padding: 0 6px; line-height: 16px; color: #fff;
+  }
+  .file-head .status.A { background: #28a745; }
+  .file-head .status.M { background: #d29922; }
+  .file-head .status.D { background: #cb2431; }
+  .file-head .status.R { background: #6f42c1; }
+  .file-head .status.C { background: #6f42c1; }
+  .file-head .status.T { background: #586069; }
+  .file-head .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-head .dir { color: var(--vscode-descriptionForeground); }
+  .file-head .grow { flex: 1 1 auto; }
+  .accept-file {
+    flex: 0 0 auto; cursor: pointer; font-size: 11px;
+    border: 1px solid var(--vscode-panel-border); border-radius: 4px;
+    padding: 1px 8px; color: var(--vscode-foreground);
+    background: var(--vscode-button-secondaryBackground, transparent);
+  }
+  .accept-file:hover { background: var(--vscode-button-secondaryHoverBackground, var(--vscode-list-hoverBackground)); }
+  .hunk {
+    border-left: 3px solid transparent;
+    margin: 0;
+  }
+  .hunk.current { border-left-color: var(--vscode-focusBorder, #007fd4); background: rgba(0,127,212,0.06); }
+  .hunk-head {
+    padding: 2px 12px; color: var(--vscode-descriptionForeground); font-size: 11px;
+    background: var(--vscode-sideBar-background, rgba(128,128,128,.06));
+    display: flex; align-items: center; gap: 8px;
+  }
+  .hunk-head .accept {
+    cursor: pointer; border: 1px solid var(--vscode-panel-border); border-radius: 4px;
+    padding: 0 6px; font-size: 10px; color: var(--vscode-foreground);
+  }
+  .hunk-head .accept:hover { background: var(--vscode-list-hoverBackground); }
+  table.diff { border-collapse: collapse; width: 100%; table-layout: fixed; }
+  table.diff td { padding: 0; vertical-align: top; width: 50%; }
+  .gutter {
+    width: 48px; min-width: 48px; text-align: right; padding: 0 6px;
+    color: var(--vscode-descriptionForeground); user-select: none;
+    border-right: 1px solid var(--vscode-panel-border);
+    font-size: 11px;
+  }
+  .code {
+    padding: 0 8px; white-space: pre-wrap; word-break: break-all; tab-size: 4;
+    font-family: var(--vscode-editor-fontFamily, monospace);
+    overflow-wrap: anywhere;
+  }
+  .col-left  { border-right: 1px solid var(--vscode-panel-border); }
+  td.del  .code { background: rgba(224,108,117,.16); }
+  td.del  .gutter { background: rgba(224,108,117,.10); }
+  td.add  .code { background: rgba(152,195,121,.16); }
+  td.add  .gutter { background: rgba(152,195,121,.10); }
+  td.ctx  .code { color: var(--vscode-foreground); }
+  td.empty .code { background: rgba(128,128,128,.05); }
+  .bin { padding: 8px 12px; color: var(--vscode-descriptionForeground); font-style: italic; }
+  .empty-diff { padding: 14px 12px; color: var(--vscode-descriptionForeground); }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <span class="legend"><span class="l">◀ ${escapeHtml(leftLabel)}</span> (对比分支) &nbsp;·&nbsp; <span class="r">${escapeHtml(rightLabel)} ▶</span> (当前分支)</span>
+  <span class="spacer"></span>
+  <span class="hint"><b>Alt</b>+<b>↓</b> 下一处差异 · <b>Alt</b>+<b>↑</b> 上一处 · <b>Alt</b>+<b>→</b> 采纳左侧代码</span>
+</div>
+<div class="filelist" id="filelist"><span class="fcount">加载中…</span></div>
+<div class="scroll" id="scroll"></div>
+
+<script>
+(function () {
+  const vscode = acquireVsCodeApi();
+  const state = {
+    files: ${filesJson},
+    leftLabel: ${leftJson},
+    rightLabel: ${rightJson},
+  };
+  const scrollEl = document.getElementById('scroll');
+  const filelistEl = document.getElementById('filelist');
+
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function splitPath(p) {
+    const i = p.lastIndexOf('/');
+    if (i === -1) { return { dir: '', name: p }; }
+    return { dir: p.slice(0, i + 1), name: p.slice(i + 1) };
+  }
+
+  // Build aligned side-by-side rows from a hunk.
+  function renderHunkRows(hunk) {
+    const rows = [];
+    let li = hunk.leftStart, ri = hunk.rightStart;
+    let leftBuf = [], rightBuf = [];
+    function flush() {
+      const n = Math.max(leftBuf.length, rightBuf.length);
+      for (let k = 0; k < n; k++) {
+        rows.push({ left: leftBuf[k] || null, right: rightBuf[k] || null });
+      }
+      leftBuf = []; rightBuf = [];
+    }
+    for (const ln of hunk.lines) {
+      if (ln.type === ' ') {
+        flush();
+        rows.push({
+          left: { no: li++, text: ln.text, kind: 'ctx' },
+          right: { no: ri++, text: ln.text, kind: 'ctx' },
+        });
+      } else if (ln.type === '-') {
+        leftBuf.push({ no: li++, text: ln.text, kind: 'del' });
+      } else {
+        rightBuf.push({ no: ri++, text: ln.text, kind: 'add' });
+      }
+    }
+    flush();
+    return rows;
+  }
+
+  function renderHunk(file, hunk, globalIdx) {
+    const rows = renderHunkRows(hunk);
+    const rowsHtml = rows.map(r => {
+      const L = r.left, R = r.right;
+      let leftTd, rightTd;
+      if (L && R) {
+        leftTd  = '<td class="' + L.kind + '"><div class="gutter">' + L.no + '</div><div class="code">' + escapeHtml(L.text) + '</div></td>';
+        rightTd = '<td class="' + R.kind + '"><div class="gutter">' + R.no + '</div><div class="code">' + escapeHtml(R.text) + '</div></td>';
+      } else if (L) {
+        leftTd  = '<td class="' + L.kind + '"><div class="gutter">' + L.no + '</div><div class="code">' + escapeHtml(L.text) + '</div></td>';
+        rightTd = '<td class="empty"><div class="gutter"></div><div class="code"></div></td>';
+      } else {
+        leftTd  = '<td class="empty"><div class="gutter"></div><div class="code"></div></td>';
+        rightTd = '<td class="' + R.kind + '"><div class="gutter">' + R.no + '</div><div class="code">' + escapeHtml(R.text) + '</div></td>';
+      }
+      return '<tr>' + leftTd + rightTd + '</tr>';
+    }).join('');
+    const isRename = (file.status === 'R' || file.status === 'C') && file.oldPath;
+    const head = isRename
+      ? escapeHtml(file.oldPath) + ' → ' + escapeHtml(file.path)
+      : '@@ -' + hunk.leftStart + ',' + hunk.leftCount + ' +' + hunk.rightStart + ',' + hunk.rightCount + ' @@';
+    return '<div class="hunk" data-file="' + escapeHtml(file.path) + '" data-index="' + globalIdx + '">' +
+      '<div class="hunk-head"><span>' + head + '</span>' +
+      '<span class="grow" style="flex:1"></span>' +
+      '<span class="accept" data-accept="1">采纳左侧 (Alt→)</span></div>' +
+      '<table class="diff">' + rowsHtml + '</table></div>';
+  }
+
+  function renderFileSection(file, idxStart) {
+    const sp = splitPath(file.path);
+    let body;
+    if (file.binary) {
+      body = '<div class="bin">二进制文件不同（无法内联显示）</div>';
+    } else if (!file.hunks.length) {
+      body = '<div class="empty-diff">无文本差异</div>';
+    } else {
+      body = file.hunks.map((h, i) => renderHunk(file, h, idxStart + i)).join('');
+    }
+    const rename = (file.status === 'R' || file.status === 'C') && file.oldPath
+      ? '<span class="dir">' + escapeHtml(file.oldPath) + ' → </span>' : '';
+    return '<div class="file" id="file-' + escapeHtml(encodeURIComponent(file.path)) + '">' +
+      '<div class="file-head">' +
+        '<span class="status ' + escapeHtml(file.status) + '">' + escapeHtml(file.status) + '</span>' +
+        rename +
+        '<span class="name"><span class="dir">' + escapeHtml(sp.dir) + '</span>' + escapeHtml(sp.name) + '</span>' +
+        '<span class="grow"></span>' +
+        '<span class="accept-file" data-accept-file="' + escapeHtml(file.path) + '">采纳文件 (取左侧)</span>' +
+      '</div>' + body + '</div>';
+  }
+
+  let hunksEls = [];
+  let currentHunk = -1;
+
+  function renderAll() {
+    let gi = 0;
+    state.files.forEach(f => { f._hunkBase = gi; gi += f.hunks.length; });
+    scrollEl.innerHTML = state.files.map(f => renderFileSection(f, f._hunkBase)).join('');
+    reindex();
+    renderFileList();
+  }
+
+  function renderFileList() {
+    filelistEl.innerHTML = '<span class="fcount">' + state.files.length + ' 个文件变更</span>' +
+      state.files.map(f => {
+        const sp = splitPath(f.path);
+        return '<span class="chip" data-jump="' + escapeHtml(encodeURIComponent(f.path)) + '">' +
+          '<span class="st ' + escapeHtml(f.status) + '">' + escapeHtml(f.status) + '</span>' +
+          '<span class="p">' + escapeHtml(sp.dir + sp.name) + '</span></span>';
+      }).join('');
+  }
+
+  function reindex() {
+    hunksEls = Array.from(scrollEl.querySelectorAll('.hunk'));
+    if (currentHunk >= hunksEls.length) { currentHunk = hunksEls.length - 1; }
+    if (currentHunk < 0 && hunksEls.length) { currentHunk = 0; setCurrent(0); }
+  }
+
+  function setCurrent(idx) {
+    if (idx < 0 || idx >= hunksEls.length) { return; }
+    hunksEls.forEach(h => h.classList.remove('current'));
+    currentHunk = idx;
+    const el = hunksEls[idx];
+    if (el) { el.classList.add('current'); el.scrollIntoView({ block: 'center' }); }
+  }
+  function nextHunk() { setCurrent(Math.min(currentHunk + 1, hunksEls.length - 1)); }
+  function prevHunk() { setCurrent(Math.max(currentHunk - 1, 0)); }
+
+  function acceptCurrent() {
+    const el = hunksEls[currentHunk];
+    if (!el) { return; }
+    const file = el.dataset.file;
+    const index = parseInt(el.dataset.index, 10);
+    vscode.postMessage({ type: 'acceptHunk', file: file, index: index });
+  }
+
+  scrollEl.addEventListener('click', (e) => {
+    const accept = e.target.closest('[data-accept]');
+    if (accept) {
+      const hunkEl = accept.closest('.hunk');
+      if (hunkEl) { vscode.postMessage({ type: 'acceptHunk', file: hunkEl.dataset.file, index: parseInt(hunkEl.dataset.index, 10) }); }
+      return;
+    }
+    const acceptFile = e.target.closest('[data-accept-file]');
+    if (acceptFile) {
+      vscode.postMessage({ type: 'acceptFile', file: acceptFile.dataset.acceptFile });
+      return;
+    }
+    const hunkEl = e.target.closest('.hunk');
+    if (hunkEl) {
+      const idx = hunksEls.indexOf(hunkEl);
+      if (idx >= 0) { setCurrent(idx); }
+    }
+  });
+
+  filelistEl.addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-jump]');
+    if (!chip) { return; }
+    const id = 'file-' + chip.dataset.jump;
+    const target = document.getElementById(id);
+    if (target) {
+      target.scrollIntoView({ block: 'start' });
+      const firstHunk = target.querySelector('.hunk');
+      if (firstHunk) { const idx = hunksEls.indexOf(firstHunk); if (idx >= 0) { setCurrent(idx); } }
+    }
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (!e.altKey) { return; }
+    if (e.key === 'ArrowDown') { e.preventDefault(); nextHunk(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); prevHunk(); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); acceptCurrent(); }
+  });
+
+  window.addEventListener('message', (e) => {
+    const m = e.data;
+    if (m.type === 'fileUpdated' && m.file != null) {
+      const f = state.files.find(x => x.path === m.file);
+      if (f && m.hunks) {
+        f.hunks = m.hunks;
+        f.binary = !!m.binary;
+        renderAll();
+        const target = document.getElementById('file-' + encodeURIComponent(m.file));
+        if (target) { target.scrollIntoView({ block: 'start' }); }
+      }
+    } else if (m.type === 'allUpdated') {
+      state.files = m.files || state.files;
+      renderAll();
+    }
+  });
+
+  renderAll();
+  vscode.postMessage({ type: 'ready' });
+})();
+</script>
+</body></html>`;
+}
+
+async function openComparePanel(repo: Repository, item: BranchItem): Promise<void> {
+    const head = repo.state.HEAD?.name ?? 'HEAD';
+    const leftRef = item.ref.name!;
+    const cwd = repo.rootUri.fsPath;
+
+    // 1) List changed files (left = other branch, right = current working tree)
+    let nameStatus: ChangedFile[];
+    try {
+        const { stdout } = await execFileAsync(
+            getGitPath(),
+            ['diff', '-M', '--name-status', leftRef],
+            { cwd }
+        );
+        nameStatus = parseNameStatusOutput(stdout);
+    } catch (e: any) {
+        vscode.window.showErrorMessage(String(e.stderr ?? e.message ?? e).trim());
+        return;
+    }
+    if (nameStatus.length === 0) {
+        vscode.window.showInformationMessage(`"${leftRef}" 与当前分支 "${head}" 没有差异。`);
+        return;
+    }
+
+    // 2) Fetch full unified diff (only the changed parts)
+    let patch = '';
+    try {
+        const { stdout } = await execFileAsync(
+            getGitPath(),
+            ['diff', '-M', '-U3', leftRef],
+            { cwd, maxBuffer: SHOW_MAX_BUFFER }
+        );
+        patch = stdout;
+    } catch (e: any) {
+        vscode.window.showErrorMessage(String(e.stderr ?? e.message ?? e).trim());
+        return;
+    }
+
+    const diffMap = parseUnifiedDiff(patch);
+    // Merge status info into the parsed map (status keyed by new path)
+    const files: CompareFile[] = nameStatus.map(cf => {
+        const parsed = diffMap.get(cf.path) ?? { status: cf.status, path: cf.path, oldPath: cf.oldPath, binary: false, hunks: [] };
+        parsed.status = cf.status;
+        if (cf.oldPath) { parsed.oldPath = cf.oldPath; }
+        return parsed;
+    });
+
+    const panel = vscode.window.createWebviewPanel(
+        'gitBranchCompare',
+        `Compare: ${leftRef} ↔ ${head}`,
+        vscode.ViewColumn.Active,
+        { enableScripts: true, retainContextWhenHidden: true }
+    );
+
+    panel.webview.html = buildCompareHtml(leftRef, head, files, panel.webview.cspSource);
+
+    panel.webview.onDidReceiveMessage(async (msg) => {
+        if (msg?.type === 'acceptFile') {
+            const p = String(msg.file ?? '');
+            if (!p) { return; }
+            await applyFileFromLeft(repo, leftRef, p);
+            await refreshFileHunks(repo, leftRef, p, panel, files);
+        } else if (msg?.type === 'acceptHunk') {
+            const p = String(msg.file ?? '');
+            const gIdx = Number(msg.index ?? -1);
+            if (!p || gIdx < 0) { return; }
+            // Convert the global hunk index (across all files) to a per-file index.
+            let base = 0;
+            let target: CompareFile | undefined;
+            let localIdx = -1;
+            for (const f of files) {
+                if (gIdx < base + f.hunks.length) { target = f; localIdx = gIdx - base; break; }
+                base += f.hunks.length;
+            }
+            if (!target || localIdx < 0) { return; }
+            await applyHunkFromLeft(repo, leftRef, target.path, localIdx, files);
+            await refreshFileHunks(repo, leftRef, target.path, panel, files);
+        }
+    });
+}
+
+async function applyFileFromLeft(repo: Repository, leftRef: string, filePath: string): Promise<void> {
+    const abs = path.join(repo.rootUri.fsPath, filePath);
+    try {
+        const { stdout } = await execFileAsync(getGitPath(), ['show', `${leftRef}:${filePath}`], { cwd: repo.rootUri.fsPath, maxBuffer: SHOW_MAX_BUFFER });
+        await fs.promises.mkdir(path.dirname(abs), { recursive: true });
+        await fs.promises.writeFile(abs, stdout, 'utf8');
+    } catch {
+        // left side has no such file → delete it from working tree
+        try { await fs.promises.unlink(abs); } catch { /* ignore */ }
+    }
+}
+
+async function applyHunkFromLeft(
+    repo: Repository,
+    leftRef: string,
+    filePath: string,
+    hunkIndex: number,
+    files: CompareFile[],
+): Promise<void> {
+    const file = files.find(f => f.path === filePath);
+    if (!file) { return; }
+    // Renames/copies: take the whole file from the left branch.
+    if (file.status === 'R' || file.status === 'C') {
+        await applyFileFromLeft(repo, leftRef, filePath);
+        return;
+    }
+    const hunk = file.hunks[hunkIndex];
+    if (!hunk) { return; }
+    const abs = path.join(repo.rootUri.fsPath, filePath);
+
+    const readUtf8 = async (p: string) => (await fs.promises.readFile(p, 'utf8'));
+    let rightContent: string;
+    try {
+        rightContent = await readUtf8(abs);
+    } catch {
+        rightContent = '';
+    }
+    let leftContent = '';
+    try {
+        const { stdout } = await execFileAsync(getGitPath(), ['show', `${leftRef}:${filePath}`], { cwd: repo.rootUri.fsPath, maxBuffer: SHOW_MAX_BUFFER });
+        leftContent = stdout;
+    } catch {
+        leftContent = '';
+    }
+
+    const rightLines = rightContent.split('\n');
+    const leftLines = leftContent.split('\n');
+
+    const rStart = hunk.rightStart - 1;
+    const rEnd = rStart + hunk.rightCount;
+    const lStart = hunk.leftStart - 1;
+    const lEnd = lStart + hunk.leftCount;
+
+    const newLines = [
+        ...rightLines.slice(0, rStart),
+        ...leftLines.slice(lStart, lEnd),
+        ...rightLines.slice(rEnd),
+    ];
+    const newContent = newLines.join('\n');
+
+    // Whole-file deletion (e.g. status D with the entire file removed)
+    if (newContent === '' && rightContent !== '') {
+        try { await fs.promises.unlink(abs); } catch { /* ignore */ }
+        return;
+    }
+    await fs.promises.mkdir(path.dirname(abs), { recursive: true });
+    await fs.promises.writeFile(abs, newContent, 'utf8');
+}
+
+async function refreshFileHunks(repo: Repository, leftRef: string, filePath: string, panel: vscode.WebviewPanel, files: CompareFile[]): Promise<void> {
+    try {
+        let patch = '';
+        try {
+            const { stdout } = await execFileAsync(getGitPath(), ['diff', '-M', '-U3', leftRef, '--', filePath], { cwd: repo.rootUri.fsPath, maxBuffer: SHOW_MAX_BUFFER });
+            patch = stdout;
+        } catch {
+            patch = '';
+        }
+        const map = parseUnifiedDiff(patch);
+        const parsed = map.get(filePath) ?? { status: 'M', path: filePath, binary: false, hunks: [] };
+        // Keep the extension-side model in sync so subsequent accepts use correct indices.
+        const f = files.find(x => x.path === filePath);
+        if (f) { f.hunks = parsed.hunks; f.binary = parsed.binary; }
+        panel.webview.postMessage({ type: 'fileUpdated', file: filePath, hunks: parsed.hunks, binary: parsed.binary });
+    } catch (e: any) {
+        vscode.window.showErrorMessage(String(e.stderr ?? e.message ?? e).trim());
+    }
+}
+
 export function registerCommands(
     context: vscode.ExtensionContext,
     gitApi: GitApi,
@@ -1382,60 +1995,11 @@ export function registerCommands(
             vscode.window.showErrorMessage('No current branch.');
             return;
         }
-
-        let diffLines: string[];
-        try {
-            const { stdout } = await execFileAsync(
-                getGitPath(),
-                ['diff', `${head}...${item.ref.name}`, '--name-status'],
-                { cwd: item.repo.rootUri.fsPath }
-            );
-            diffLines = stdout.trim().split('\n').filter(Boolean);
-        } catch (e: any) {
-            vscode.window.showErrorMessage(String(e.stderr ?? e.message ?? e).trim());
+        if (!item.ref.name) {
+            vscode.window.showErrorMessage('Selected ref has no name.');
             return;
         }
-
-        if (diffLines.length === 0) {
-            vscode.window.showInformationMessage(`No differences between "${head}" and "${item.ref.name}".`);
-            return;
-        }
-
-        const statusLabels: Record<string, string> = { A: 'Added', M: 'Modified', D: 'Deleted', R: 'Renamed', C: 'Copied' };
-        type FileEntry = { label: string; description: string; filePath: string; leftRef: string; rightRef: string };
-        const entries: FileEntry[] = diffLines.map(line => {
-            const parts = line.split('\t');
-            const statusCode = parts[0][0];
-            // Renames/copies: <STATUS>\t<old>\t<new> — use the new path for the right side, old path for left
-            const isRenameOrCopy = statusCode === 'R' || statusCode === 'C';
-            const leftPath = isRenameOrCopy ? parts[1] : parts[1];
-            const rightPath = isRenameOrCopy ? parts[2] : parts[1];
-            return {
-                label: rightPath,
-                description: statusLabels[statusCode] ?? parts[0],
-                filePath: rightPath,
-                leftRef: statusCode === 'A' ? '' : head,   // Added files don't exist in current
-                rightRef: statusCode === 'D' ? '' : item.ref.name!, // Deleted files don't exist in target
-            };
-        });
-
-        const picked = await vscode.window.showQuickPick(entries, {
-            placeHolder: `${entries.length} file(s) changed  ·  ${head}  ↔  ${item.ref.name}`,
-            matchOnDescription: true,
-        });
-        if (!picked) { return; }
-
-        const absUri = vscode.Uri.joinPath(item.repo.rootUri, picked.filePath);
-        // For added/deleted files use an empty git URI (shows empty editor on that side)
-        const leftUri  = picked.leftRef  ? gitApi.toGitUri(absUri, picked.leftRef)  : absUri.with({ scheme: 'git', query: JSON.stringify({ path: absUri.fsPath, ref: '~' }) });
-        const rightUri = picked.rightRef ? gitApi.toGitUri(absUri, picked.rightRef) : absUri.with({ scheme: 'git', query: JSON.stringify({ path: absUri.fsPath, ref: '~' }) });
-
-        await vscode.commands.executeCommand(
-            'vscode.diff',
-            leftUri,
-            rightUri,
-            `${picked.filePath}  (${head} ↔ ${item.ref.name})`
-        );
+        await openComparePanel(item.repo, item);
     });
 
     // ---- Remote branch commands ----
