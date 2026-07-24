@@ -287,6 +287,27 @@ async function getChangedFilesBetween(repo: Repository, leftRef: string, rightRe
     return parseNameStatusOutput(stdout);
 }
 
+// Full side-by-side diff for a single commit (vs. its first parent), showing only
+// the changed hunks. Used by the history viewer's inline "double-click to diff" mode.
+// The left side is the parent (old) and the right side is the commit (latest code).
+async function getCommitDiff(repo: Repository, hash: string, parent: string | undefined): Promise<CompareFile[]> {
+    const left = parent && parent.length > 0 ? parent : EMPTY_TREE_SHA;
+    const { stdout } = await execFileAsync(
+        getGitPath(),
+        ['diff', '-M', '-U3', left, hash],
+        { cwd: repo.rootUri.fsPath, maxBuffer: SHOW_MAX_BUFFER }
+    );
+    const map = parseUnifiedDiff(stdout);
+    const nameStatus = await getChangedFiles(repo, hash, parent);
+    return nameStatus.map(cf => {
+        const parsed = map.get(cf.path)
+            ?? { status: cf.status, path: cf.path, oldPath: cf.oldPath, binary: false, hunks: [] };
+        parsed.status = cf.status;
+        if (cf.oldPath) { parsed.oldPath = cf.oldPath; }
+        return parsed;
+    });
+}
+
 // Custom scheme so we have full control over content resolution.
 // Built-in `git:` scheme's behavior for refs that don't contain the file is
 // inconsistent across VS Code versions (sometimes returns empty, sometimes
@@ -604,8 +625,13 @@ function buildHistoryHtml(
   .files-toolbar .commit-info {
     text-transform: none; letter-spacing: 0;
     font-weight: normal; color: var(--vscode-foreground);
+    flex: 1 1 auto; min-width: 0; display: flex; align-items: center;
+    overflow: hidden; white-space: nowrap;
   }
-  .files-toolbar .commit-info .hash { color: #e5c07b; font-weight: bold; margin-right: 6px; }
+  .files-toolbar .commit-info .subject {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+  }
+  .files-toolbar .commit-info .hash { color: #e5c07b; font-weight: bold; margin-right: 6px; flex: 0 0 auto; }
   .files-empty {
     padding: 14px; color: var(--vscode-descriptionForeground);
     font-size: 12px;
@@ -660,6 +686,78 @@ function buildHistoryHtml(
     color: var(--vscode-descriptionForeground);
     font-size: 11px;
   }
+
+  /* Files-toolbar view toggle (list ↔ inline diff) */
+  .view-toggle {
+    margin-left: auto;
+    display: inline-flex;
+    border: 1px solid var(--vscode-panel-border);
+    border-radius: 999px; overflow: hidden;
+    background: var(--vscode-editor-background);
+    text-transform: none; letter-spacing: 0;
+  }
+  .view-toggle button {
+    background: transparent; color: var(--vscode-foreground);
+    border: 0; border-left: 1px solid var(--vscode-panel-border);
+    padding: 2px 12px; font-size: 11px; line-height: 18px; font-weight: 500;
+    cursor: pointer; font-family: inherit; letter-spacing: 0;
+  }
+  .view-toggle button:first-child { border-left: 0; }
+  .view-toggle button.active {
+    background: var(--vscode-button-background, var(--vscode-list-activeSelectionBackground));
+    color: var(--vscode-button-foreground, var(--vscode-list-activeSelectionForeground));
+    cursor: default;
+  }
+
+  /* ---- Inline side-by-side commit diff (double-click a commit) ---- */
+  .inline-diff .file { border-bottom: 8px solid var(--vscode-panel-border, #333); }
+  .inline-diff .file-head {
+    position: sticky; top: var(--toolbar-h, 34px); z-index: 10;
+    display: flex; align-items: center; gap: 8px;
+    padding: 5px 12px;
+    background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+    border-top: 1px solid var(--vscode-panel-border);
+    border-bottom: 1px solid var(--vscode-panel-border);
+  }
+  .inline-diff .file-head .status {
+    flex: 0 0 auto; font-weight: 700; font-size: 11px;
+    border-radius: 3px; padding: 0 6px; line-height: 16px; color: #fff;
+  }
+  .inline-diff .file-head .status.A { background: #28a745; }
+  .inline-diff .file-head .status.M { background: #d29922; }
+  .inline-diff .file-head .status.D { background: #cb2431; }
+  .inline-diff .file-head .status.R { background: #6f42c1; }
+  .inline-diff .file-head .status.C { background: #6f42c1; }
+  .inline-diff .file-head .status.T { background: #586069; }
+  .inline-diff .file-head .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .inline-diff .file-head .dir { color: var(--vscode-descriptionForeground); }
+  .inline-diff .file-head .old { color: var(--vscode-descriptionForeground); }
+  .inline-diff .hunk { margin: 0; }
+  .inline-diff .hunk-head {
+    padding: 2px 12px; color: var(--vscode-descriptionForeground); font-size: 11px;
+    background: var(--vscode-sideBar-background, rgba(128,128,128,.06));
+    border-bottom: 1px solid var(--vscode-panel-border);
+  }
+  .inline-diff table.diff { border-collapse: collapse; width: 100%; table-layout: fixed; }
+  .inline-diff table.diff td { padding: 0; vertical-align: top; width: 50%; }
+  .inline-diff .line { display: flex; align-items: stretch; }
+  .inline-diff .gutter {
+    flex: 0 0 48px; width: 48px; min-width: 48px; text-align: right; padding: 0 6px;
+    color: var(--vscode-descriptionForeground); user-select: none;
+    border-right: 1px solid var(--vscode-panel-border); font-size: 11px;
+  }
+  .inline-diff .code {
+    flex: 1 1 auto; min-width: 0; padding: 0 8px; white-space: pre-wrap; word-break: break-all;
+    font-family: var(--vscode-editor-fontFamily, monospace); tab-size: 4; overflow-wrap: anywhere;
+  }
+  .inline-diff .col-left { border-right: 1px solid var(--vscode-panel-border); }
+  .inline-diff td.del .code { background: rgba(224,108,117,.16); }
+  .inline-diff td.del .gutter { background: rgba(224,108,117,.10); }
+  .inline-diff td.add .code { background: rgba(152,195,121,.16); }
+  .inline-diff td.add .gutter { background: rgba(152,195,121,.10); }
+  .inline-diff td.empty .code { background: rgba(128,128,128,.05); }
+  .inline-diff .bin { padding: 8px 12px; color: var(--vscode-descriptionForeground); font-style: italic; }
+  .inline-diff .empty-diff { padding: 14px 12px; color: var(--vscode-descriptionForeground); }
 </style>
 </head>
 <body>
@@ -716,6 +814,10 @@ function buildHistoryHtml(
   <div class="files-toolbar">
     <span>Files Changed</span>
     <span class="commit-info" id="commit-info"></span>
+    <div class="view-toggle" id="view-toggle">
+      <button type="button" data-view="list" class="active">文件</button>
+      <button type="button" data-view="diff">差异</button>
+    </div>
   </div>
   <div id="files"><div class="files-empty">Select a commit to view its changed files.</div></div>
 </div>
@@ -755,8 +857,19 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
   const commitsEl = document.getElementById('commits');
   const filesEl = document.getElementById('files');
   const infoEl = document.getElementById('commit-info');
+  // Keep the inline-diff file headers docked *below* the sticky files-toolbar
+  // (which shows the commit message) so a long message never overlaps the diff.
+  const filesToolbarEl = document.querySelector('.files-toolbar');
+  function syncToolbarHeight() {
+    if (filesToolbarEl) {
+      document.documentElement.style.setProperty('--toolbar-h', filesToolbarEl.offsetHeight + 'px');
+    }
+  }
+  syncToolbarHeight();
+  window.addEventListener('resize', syncToolbarHeight);
   let currentHash = null;
   let currentParent = null;
+  let viewMode = 'list'; // 'list' (file picker) | 'diff' (inline side-by-side)
 
   function escapeHtml(s) {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -784,6 +897,65 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
         '<span class="path"><span class="dir">' + escapeHtml(sp.dir) + '</span>' + escapeHtml(sp.name) + '</span>' +
       '</div>';
     }).join('');
+  }
+
+  function setViewMode(mode) {
+    viewMode = mode;
+    const btns = document.querySelectorAll('#view-toggle button');
+    btns.forEach(b => b.classList.toggle('active', b.dataset.view === mode));
+  }
+
+  // Inline side-by-side diff for a single commit (double-click a row).
+  // Left column = parent (old), right column = commit (latest code); only changed hunks are shown.
+  function diffHunkRows(hunk) {
+    const rows = [];
+    let li = hunk.leftStart, ri = hunk.rightStart;
+    let lb = [], rb = [];
+    function flush() {
+      const n = Math.max(lb.length, rb.length);
+      for (let k = 0; k < n; k++) { rows.push({ l: lb[k] || null, r: rb[k] || null }); }
+      lb = []; rb = [];
+    }
+    for (const ln of hunk.lines) {
+      if (ln.type === ' ') { flush(); rows.push({ l: { no: li++, text: ln.text, kind: 'ctx' }, r: { no: ri++, text: ln.text, kind: 'ctx' } }); }
+      else if (ln.type === '-') { lb.push({ no: li++, text: ln.text, kind: 'del' }); }
+      else { rb.push({ no: ri++, text: ln.text, kind: 'add' }); }
+    }
+    flush();
+    return rows;
+  }
+  function renderDiffHunk(file, hunk) {
+    const rows = diffHunkRows(hunk);
+    const rowsHtml = rows.map(r => {
+      const L = r.l, R = r.r;
+      const td = (c, no, t) => '<td class="' + c + '"><div class="line"><div class="gutter">' + no + '</div><div class="code">' + escapeHtml(t) + '</div></div></td>';
+      if (L && R) { return '<tr>' + td(L.kind, L.no, L.text) + td(R.kind, R.no, R.text) + '</tr>'; }
+      if (L) { return '<tr>' + td(L.kind, L.no, L.text) + '<td class="empty"><div class="line"><div class="gutter"></div><div class="code"></div></div></td></tr>'; }
+      return '<tr><td class="empty"><div class="line"><div class="gutter"></div><div class="code"></div></div></td>' + td(R.kind, R.no, R.text) + '</tr>';
+    }).join('');
+    const isRename = (file.status === 'R' || file.status === 'C') && file.oldPath;
+    const head = isRename
+      ? escapeHtml(file.oldPath) + ' → ' + escapeHtml(file.path)
+      : '@@ -' + hunk.leftStart + ',' + hunk.leftCount + ' +' + hunk.rightStart + ',' + hunk.rightCount + ' @@';
+    return '<div class="hunk"><div class="hunk-head"><span>' + head + '</span></div><table class="diff">' + rowsHtml + '</table></div>';
+  }
+  function renderDiffFile(file) {
+    const sp = splitPath(file.path);
+    let body;
+    if (file.binary) { body = '<div class="bin">二进制文件不同（无法内联显示）</div>'; }
+    else if (!file.hunks.length) { body = '<div class="empty-diff">无文本差异</div>'; }
+    else { body = file.hunks.map(h => renderDiffHunk(file, h)).join(''); }
+    const rename = (file.status === 'R' || file.status === 'C') && file.oldPath
+      ? '<span class="old">' + escapeHtml(file.oldPath) + ' → </span>' : '';
+    return '<div class="file"><div class="file-head">' +
+      '<span class="status ' + escapeHtml(file.status) + '">' + escapeHtml(file.status) + '</span>' +
+      rename +
+      '<span class="name"><span class="dir">' + escapeHtml(sp.dir) + '</span>' + escapeHtml(sp.name) + '</span>' +
+      '</div>' + body + '</div>';
+  }
+  function renderCommitDiff(files) {
+    if (!files || !files.length) { filesEl.innerHTML = '<div class="files-empty">无文件改动。</div>'; return; }
+    filesEl.innerHTML = '<div class="inline-diff">' + files.map(renderDiffFile).join('') + '</div>';
   }
 
   // Selection state — multi-select: plain click = single, ctrl/cmd+click = toggle, shift+click = contiguous range.
@@ -825,7 +997,8 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
       const row = sel[0];
       currentHash = row.dataset.hash;
       currentParent = row.dataset.parent || '';
-      infoEl.innerHTML = '<span class="hash">' + escapeHtml(row.dataset.display) + '</span>' + escapeHtml(row.dataset.subject);
+      infoEl.innerHTML = '<span class="hash">' + escapeHtml(row.dataset.display) + '</span><span class="subject" title="' + escapeHtml(row.dataset.subject) + '">' + escapeHtml(row.dataset.subject) + '</span>';
+      setViewMode('list');
       filesEl.innerHTML = '<div class="files-empty">Loading…</div>';
       vscode.postMessage({ type: 'selectCommit', hash: currentHash, parent: currentParent });
       return;
@@ -882,6 +1055,44 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
     updateDetailsFromSelection();
   });
 
+  // Double-click a commit → inline side-by-side diff of all changed files (no file picking).
+  commitsEl.addEventListener('dblclick', (e) => {
+    const row = e.target.closest('tr.commit-row');
+    if (!row) { return; }
+    clearSelection();
+    row.classList.add('selected');
+    anchorRow = row;
+    rangeMode = false; rangeFrom = null; rangeTo = null;
+    currentHash = row.dataset.hash;
+    currentParent = row.dataset.parent || '';
+    infoEl.innerHTML = '<span class="hash">' + escapeHtml(row.dataset.display) + '</span><span class="subject" title="' + escapeHtml(row.dataset.subject) + '">' + escapeHtml(row.dataset.subject) + '</span>';
+    setViewMode('diff');
+    filesEl.innerHTML = '<div class="files-empty">加载差异…</div>';
+    vscode.postMessage({ type: 'selectCommitDiff', hash: currentHash, parent: currentParent });
+  });
+
+  // Files-toolbar toggle: list (file picker) ↔ inline diff.
+  const viewToggle = document.getElementById('view-toggle');
+  if (viewToggle) {
+    viewToggle.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-view]');
+      if (!btn) { return; }
+      const mode = btn.dataset.view;
+      if (mode === 'list') {
+        setViewMode('list');
+        if (currentHash && !rangeMode) {
+          filesEl.innerHTML = '<div class="files-empty">Loading…</div>';
+          vscode.postMessage({ type: 'selectCommit', hash: currentHash, parent: currentParent });
+        }
+      } else if (mode === 'diff') {
+        if (!currentHash || rangeMode) { return; }
+        setViewMode('diff');
+        filesEl.innerHTML = '<div class="files-empty">加载差异…</div>';
+        vscode.postMessage({ type: 'selectCommitDiff', hash: currentHash, parent: currentParent });
+      }
+    });
+  }
+
   filesEl.addEventListener('click', (e) => {
     const row = e.target.closest('.file-row');
     if (!row) { return; }
@@ -923,11 +1134,17 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
 
   window.addEventListener('message', (e) => {
     const m = e.data;
-    if (m?.type === 'files' && m.hash === currentHash && !rangeMode) {
+    if (m?.type === 'files' && m.hash === currentHash && !rangeMode && viewMode === 'list') {
       if (m.error) {
         filesEl.innerHTML = '<div class="files-empty">' + escapeHtml(m.error) + '</div>';
       } else {
         renderFiles(m.files);
+      }
+    } else if (m?.type === 'commitDiff' && m.hash === currentHash && !rangeMode && viewMode === 'diff') {
+      if (m.error) {
+        filesEl.innerHTML = '<div class="files-empty">' + escapeHtml(m.error) + '</div>';
+      } else {
+        renderCommitDiff(m.files);
       }
     } else if (m?.type === 'rangeFiles' && rangeMode && m.fromHash === rangeFrom && m.toHash === rangeTo) {
       if (m.error) {
@@ -2471,6 +2688,13 @@ export function registerCommands(
                         panel.webview.postMessage({ type: 'files', hash: msg.hash, files });
                     } catch (e: any) {
                         panel.webview.postMessage({ type: 'files', hash: msg.hash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
+                    }
+                } else if (msg?.type === 'selectCommitDiff') {
+                    try {
+                        const files = await getCommitDiff(repo, msg.hash, msg.parent);
+                        panel.webview.postMessage({ type: 'commitDiff', hash: msg.hash, files });
+                    } catch (e: any) {
+                        panel.webview.postMessage({ type: 'commitDiff', hash: msg.hash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
                     }
                 } else if (msg?.type === 'selectRange') {
                     try {
