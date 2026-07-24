@@ -748,7 +748,7 @@ function buildHistoryHtml(
   }
   .inline-diff .code {
     flex: 1 1 auto; min-width: 0; padding: 0 8px; white-space: pre-wrap; word-break: break-all;
-    font-family: var(--vscode-editor-fontFamily, monospace); tab-size: 4; overflow-wrap: anywhere;
+    font-family: var(--vscode-editor-font-family, 'SF Mono', Menlo, Consolas, monospace); tab-size: 4; overflow-wrap: anywhere;
   }
   .inline-diff .col-left { border-right: 1px solid var(--vscode-panel-border); }
   .inline-diff td.del .code { background: rgba(224,108,117,.16); }
@@ -1603,7 +1603,7 @@ function buildCommitDiffHtml(
   }
   .inline-diff .code {
     flex: 1 1 auto; min-width: 0; padding: 0 8px; white-space: pre-wrap; word-break: break-all;
-    font-family: var(--vscode-editor-fontFamily, monospace); tab-size: 4; overflow-wrap: anywhere;
+    font-family: var(--vscode-editor-font-family, 'SF Mono', Menlo, Consolas, monospace); tab-size: 4; overflow-wrap: anywhere;
   }
   .inline-diff .col-left { border-right: 1px solid var(--vscode-panel-border); }
   .inline-diff td.del .code { background: rgba(224,108,117,.16); }
