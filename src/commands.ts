@@ -552,12 +552,7 @@ function buildHistoryHtml(
   tr.commit-row { cursor: pointer; }
   tr.commit-row:hover td { background: var(--vscode-list-hoverBackground); }
   tr.commit-row.selected td { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
-  tr.commit-row.selected-secondary td {
-    background: var(--vscode-list-inactiveSelectionBackground, var(--vscode-list-hoverBackground));
-    color: var(--vscode-list-inactiveSelectionForeground, inherit);
-    outline: 1px dashed var(--vscode-focusBorder, #007fd4);
-    outline-offset: -1px;
-  }
+  tr.commit-row td { user-select: none; }
   /* Graph column: cap width so very-wide lane diagrams don't push subject/date off-screen;
      SVG inside scrolls horizontally if it exceeds the cap. */
   .col-graph {
@@ -738,7 +733,13 @@ function buildHistoryHtml(
   <div class="item" data-action="resetSoft">Reset (soft) to here</div>
   <div class="item danger" data-action="resetHard">Reset (hard) to here</div>
   <div class="sep"></div>
+  <div class="item" data-action="exportPatch">Export patch…</div>
   <div class="item" data-action="openInBrowser">Open commit in browser</div>
+</div>
+
+<div class="ctx-menu" id="multi-ctx-menu">
+  <div class="item" data-action="exportPatch">Export as one patch…</div>
+  <div class="item" data-action="copyHashes">Copy hashes</div>
 </div>
 
 <div class="ctx-menu" id="file-ctx-menu">
@@ -754,7 +755,6 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
   const commitsEl = document.getElementById('commits');
   const filesEl = document.getElementById('files');
   const infoEl = document.getElementById('commit-info');
-  let selectedRow = null;
   let currentHash = null;
   let currentParent = null;
 
@@ -786,61 +786,100 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
     }).join('');
   }
 
-  // Selection state — supports either single commit (vs its parent) or range (two commits).
-  let secondaryRow = null;
+  // Selection state — multi-select: plain click = single, ctrl/cmd+click = toggle, shift+click = contiguous range.
+  let anchorRow = null; // last explicitly-clicked row, used as shift-range anchor
   let rangeMode = false;
   let rangeFrom = null; // older hash (left side of diff)
   let rangeTo = null;   // newer hash (right side of diff)
 
-  function clearSecondary() {
-    if (secondaryRow) { secondaryRow.classList.remove('selected-secondary'); }
-    secondaryRow = null;
+  function allRows() {
+    return Array.from(commitsEl.querySelectorAll('tr.commit-row'));
+  }
+  function visibleRows() {
+    return allRows().filter(r => !r.classList.contains('filtered-out'));
+  }
+  function selectedRows() {
+    // DOM order: index 0 = newest (topo-order).
+    return allRows().filter(r => r.classList.contains('selected'));
+  }
+  function clearSelection() {
+    selectedRows().forEach(r => r.classList.remove('selected'));
     rangeMode = false;
     rangeFrom = null;
     rangeTo = null;
   }
 
+  function updateDetailsFromSelection() {
+    const sel = selectedRows();
+    rangeMode = false;
+    rangeFrom = null;
+    rangeTo = null;
+    if (sel.length === 0) {
+      currentHash = null;
+      currentParent = null;
+      infoEl.textContent = '';
+      filesEl.innerHTML = '<div class="files-empty">Select a commit to view its changed files.</div>';
+      return;
+    }
+    if (sel.length === 1) {
+      const row = sel[0];
+      currentHash = row.dataset.hash;
+      currentParent = row.dataset.parent || '';
+      infoEl.innerHTML = '<span class="hash">' + escapeHtml(row.dataset.display) + '</span>' + escapeHtml(row.dataset.subject);
+      filesEl.innerHTML = '<div class="files-empty">Loading…</div>';
+      vscode.postMessage({ type: 'selectCommit', hash: currentHash, parent: currentParent });
+      return;
+    }
+    // Multi-selection: show diff between the oldest and the newest selected commit.
+    const newerRow = sel[0];
+    const olderRow = sel[sel.length - 1];
+    rangeMode = true;
+    rangeFrom = olderRow.dataset.hash;
+    rangeTo   = newerRow.dataset.hash;
+    currentHash = null;
+    currentParent = null;
+    const shortFrom = (olderRow.dataset.display || rangeFrom.slice(0, 8));
+    const shortTo   = (newerRow.dataset.display || rangeTo.slice(0, 8));
+    infoEl.innerHTML =
+      '<span class="hash">' + escapeHtml(shortFrom) + '..' + escapeHtml(shortTo) + '</span>' +
+      sel.length + ' commits selected — diff between oldest and newest';
+    filesEl.innerHTML = '<div class="files-empty">Loading…</div>';
+    vscode.postMessage({ type: 'selectRange', fromHash: rangeFrom, toHash: rangeTo });
+  }
+
   commitsEl.addEventListener('click', (e) => {
     const row = e.target.closest('tr.commit-row');
     if (!row) { return; }
-    const modifier = e.metaKey || e.ctrlKey;
+    const ctrl = e.metaKey || e.ctrlKey;
+    const shift = e.shiftKey;
 
-    if (modifier && selectedRow && row !== selectedRow) {
-      // Range mode: keep primary, set secondary, compare the two.
-      if (secondaryRow && secondaryRow !== row) { secondaryRow.classList.remove('selected-secondary'); }
-      secondaryRow = row;
-      row.classList.add('selected-secondary');
-      rangeMode = true;
+    if (shift && anchorRow && anchorRow !== row) {
+      // Shift+click: select the contiguous (visible) range between anchor and this row.
+      const rows = visibleRows();
+      const a = rows.indexOf(anchorRow);
+      const b = rows.indexOf(row);
+      if (a !== -1 && b !== -1) {
+        const lo = Math.min(a, b), hi = Math.max(a, b);
+        if (!ctrl) { clearSelection(); }
+        for (let i = lo; i <= hi; i++) { rows[i].classList.add('selected'); }
+        updateDetailsFromSelection();
+        return;
+      }
+    }
 
-      // Determine older vs newer by DOM order (topo-order: lower index = newer).
-      const rows = Array.from(commitsEl.querySelectorAll('tr.commit-row'));
-      const primaryIdx = rows.indexOf(selectedRow);
-      const secondaryIdx = rows.indexOf(secondaryRow);
-      const newerRow = primaryIdx < secondaryIdx ? selectedRow : secondaryRow;
-      const olderRow = primaryIdx < secondaryIdx ? secondaryRow : selectedRow;
-      rangeFrom = olderRow.dataset.hash;
-      rangeTo   = newerRow.dataset.hash;
-
-      const shortFrom = (olderRow.dataset.display || rangeFrom.slice(0, 8));
-      const shortTo   = (newerRow.dataset.display || rangeTo.slice(0, 8));
-      infoEl.innerHTML =
-        '<span class="hash">' + escapeHtml(shortFrom) + '..' + escapeHtml(shortTo) + '</span>' +
-        'Range — diff between two commits';
-      filesEl.innerHTML = '<div class="files-empty">Loading…</div>';
-      vscode.postMessage({ type: 'selectRange', fromHash: rangeFrom, toHash: rangeTo });
+    if (ctrl) {
+      // Ctrl/Cmd+click: toggle this row in/out of the selection.
+      row.classList.toggle('selected');
+      if (row.classList.contains('selected')) { anchorRow = row; }
+      updateDetailsFromSelection();
       return;
     }
 
-    // Plain click — clear any range, set single primary.
-    clearSecondary();
-    if (selectedRow) { selectedRow.classList.remove('selected'); }
-    selectedRow = row;
+    // Plain click — single selection.
+    clearSelection();
     row.classList.add('selected');
-    currentHash = row.dataset.hash;
-    currentParent = row.dataset.parent || '';
-    infoEl.innerHTML = '<span class="hash">' + escapeHtml(row.dataset.display) + '</span>' + escapeHtml(row.dataset.subject);
-    filesEl.innerHTML = '<div class="files-empty">Loading…</div>';
-    vscode.postMessage({ type: 'selectCommit', hash: currentHash, parent: currentParent });
+    anchorRow = row;
+    updateDetailsFromSelection();
   });
 
   filesEl.addEventListener('click', (e) => {
@@ -928,10 +967,10 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
       // Scope changed — replace all rows, reset selection & file panel
       commitsEl.innerHTML = m.rowsHtml;
       loadedCount = m.loadedCount;
-      selectedRow = null;
+      anchorRow = null;
       currentHash = null;
       currentParent = null;
-      clearSecondary();
+      clearSelection();
       infoEl.textContent = '';
       filesEl.innerHTML = '<div class="files-empty">Select a commit to view its changed files.</div>';
       if (m.svgWidth && graphTh) {
@@ -1041,8 +1080,9 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
 
   // Right-click context menus (commit rows + file rows)
   const commitCtxMenu = document.getElementById('commit-ctx-menu');
+  const multiCtxMenu = document.getElementById('multi-ctx-menu');
   const fileCtxMenu = document.getElementById('file-ctx-menu');
-  let ctxTarget = null; // { kind: 'commit'|'file', ... }
+  let ctxTarget = null; // { kind: 'commit'|'multi'|'file', ... }
 
   function showCtxMenu(menu, x, y) {
     menu.style.display = 'block';
@@ -1055,6 +1095,7 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
   }
   function hideCtxMenus() {
     commitCtxMenu.style.display = 'none';
+    multiCtxMenu.style.display = 'none';
     fileCtxMenu.style.display = 'none';
     ctxTarget = null;
   }
@@ -1066,6 +1107,26 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
     const row = e.target.closest('tr.commit-row');
     if (!row) { return; }
     e.preventDefault();
+
+    // If right-clicking a row outside the current selection, make it the sole selection.
+    if (!row.classList.contains('selected')) {
+      clearSelection();
+      row.classList.add('selected');
+      anchorRow = row;
+      updateDetailsFromSelection();
+    }
+
+    const sel = selectedRows();
+    if (sel.length > 1) {
+      // Multi-selection menu (DOM order: index 0 = newest).
+      ctxTarget = {
+        kind: 'multi',
+        hashes: sel.map(r => r.dataset.hash),
+      };
+      showCtxMenu(multiCtxMenu, e.clientX, e.clientY);
+      return;
+    }
+
     ctxTarget = {
       kind: 'commit',
       hash: row.dataset.hash,
@@ -1079,13 +1140,28 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
   commitCtxMenu.addEventListener('click', (e) => {
     const item = e.target.closest('.item');
     if (!item || !ctxTarget || ctxTarget.kind !== 'commit') { return; }
-    vscode.postMessage({
-      type: 'commitAction',
-      action: item.dataset.action,
-      hash: ctxTarget.hash,
-      parent: ctxTarget.parent,
-      subject: ctxTarget.subject,
-    });
+    if (item.dataset.action === 'exportPatch') {
+      vscode.postMessage({ type: 'exportPatch', hashes: [ctxTarget.hash] });
+    } else {
+      vscode.postMessage({
+        type: 'commitAction',
+        action: item.dataset.action,
+        hash: ctxTarget.hash,
+        parent: ctxTarget.parent,
+        subject: ctxTarget.subject,
+      });
+    }
+    hideCtxMenus();
+  });
+
+  multiCtxMenu.addEventListener('click', (e) => {
+    const item = e.target.closest('.item');
+    if (!item || !ctxTarget || ctxTarget.kind !== 'multi') { return; }
+    if (item.dataset.action === 'exportPatch') {
+      vscode.postMessage({ type: 'exportPatch', hashes: ctxTarget.hashes });
+    } else if (item.dataset.action === 'copyHashes') {
+      vscode.postMessage({ type: 'copyHashes', hashes: ctxTarget.hashes });
+    }
     hideCtxMenus();
   });
 
@@ -2473,12 +2549,70 @@ export function registerCommands(
                     if (fp) { await openHistoryPanel(repo, ref, String(fp)); }
                 } else if (msg?.type === 'commitAction') {
                     await handleCommitAction(repo, msg);
+                } else if (msg?.type === 'exportPatch') {
+                    const hashes = Array.isArray(msg.hashes) ? msg.hashes.map(String).filter(Boolean) : [];
+                    await exportPatches(repo, hashes);
+                } else if (msg?.type === 'copyHashes') {
+                    const hashes = Array.isArray(msg.hashes) ? msg.hashes.map(String).filter(Boolean) : [];
+                    if (hashes.length > 0) {
+                        await vscode.env.clipboard.writeText(hashes.join('\n'));
+                        vscode.window.showInformationMessage(`Copied ${hashes.length} commit hash(es).`);
+                    }
                 }
             }, undefined, context.subscriptions);
         } catch (e: any) {
             vscode.window.showErrorMessage(String(e.stderr ?? e.message ?? e).trim());
             panel.dispose();
         }
+    }
+
+    async function exportPatches(repo: Repository, hashes: string[]): Promise<void> {
+        if (hashes.length === 0) { return; }
+
+        // Webview sends hashes in DOM order (newest first) — export oldest first so
+        // the merged patch keeps chronological commit order and `git am` applies cleanly.
+        const ordered = [...hashes].reverse();
+
+        // Default file name: single commit -> its short hash; multiple -> range.
+        const shortFirst = ordered[0].substring(0, 8);
+        const shortLast = ordered[ordered.length - 1].substring(0, 8);
+        const defaultName = ordered.length === 1
+            ? `${shortFirst}.patch`
+            : `${shortFirst}..${shortLast}-${ordered.length}-commits.patch`;
+
+        const target = await vscode.window.showSaveDialog({
+            saveLabel: 'Export patch',
+            title: `Export ${ordered.length} commit(s) into one patch`,
+            defaultUri: vscode.Uri.joinPath(repo.rootUri, defaultName),
+            filters: { 'Patch files': ['patch'], 'All files': ['*'] },
+        });
+        if (!target) { return; }
+        const outFile = target.fsPath;
+
+        await withProgress(`Exporting ${ordered.length} commit(s) into one patch...`, async () => {
+            const parts: string[] = [];
+            // Generate each commit's patch separately (works for non-contiguous
+            // selections too) and concatenate into a single file.
+            for (const h of ordered) {
+                const { stdout } = await execFileAsync(
+                    getGitPath(),
+                    ['format-patch', '-1', '--stdout', h],
+                    { cwd: repo.rootUri.fsPath, maxBuffer: 64 * 1024 * 1024 }
+                );
+                parts.push(stdout.trimEnd());
+            }
+            await fs.promises.writeFile(outFile, parts.join('\n\n') + '\n', 'utf8');
+
+            const choice = await vscode.window.showInformationMessage(
+                `Exported ${ordered.length} commit(s) into ${path.basename(outFile)}`,
+                'Open File', 'Reveal'
+            );
+            if (choice === 'Open File') {
+                await vscode.window.showTextDocument(vscode.Uri.file(outFile));
+            } else if (choice === 'Reveal') {
+                await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(outFile));
+            }
+        });
     }
 
     async function handleCommitAction(repo: Repository, msg: any): Promise<void> {
