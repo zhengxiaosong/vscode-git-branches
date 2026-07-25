@@ -71,7 +71,7 @@
       { "command": "gitBranches.setUpstream",        "title": "Set Upstream" },
       { "command": "gitBranches.createFrom",         "title": "Create Branch from Here" },
       { "command": "gitBranches.deleteLocal",        "title": "Delete Branch" },
-      { "command": "gitBranches.checkoutRemote",     "title": "Checkout (Create Tracking Branch)" },
+      { "command": "gitBranches.checkoutRemote",     "title": "Checkout (Create Local Branch)" },
       { "command": "gitBranches.pull",               "title": "Fetch" },
       { "command": "gitBranches.pullIntoCurrent",    "title": "Pull into Current Branch..." },
       { "command": "gitBranches.compareWithCurrent", "title": "Compare with Current" },
@@ -171,25 +171,26 @@
           "group": "1_actions@1"
         },
 
-        {
-          "command": "gitBranches.createFrom",
-          "when": "view == gitBranches.branches && viewItem == localBranchCurrent",
-          "group": "1_checkout@1"
-        },
+
         {
           "command": "gitBranches.update",
           "when": "view == gitBranches.branches && viewItem == localBranchCurrent",
-          "group": "2_sync@1"
+          "group": "1_sync@1"
         },
         {
           "command": "gitBranches.push",
           "when": "view == gitBranches.branches && viewItem == localBranchCurrent",
-          "group": "2_sync@2"
+          "group": "1_sync@2"
         },
         {
           "command": "gitBranches.setUpstream",
           "when": "view == gitBranches.branches && viewItem == localBranchCurrent",
-          "group": "2_sync@2"
+          "group": "1_sync@3"
+        },
+        {
+          "command": "gitBranches.createFrom",
+          "when": "view == gitBranches.branches && viewItem == localBranchCurrent",
+          "group": "2_checkout@1"
         },
         {
           "command": "gitBranches.rename",
@@ -203,7 +204,7 @@
           "group": "1_checkout@1"
         },
         {
-          "command": "gitBranches.createFrom",
+          "command": "gitBranches.checkoutAndRebase",
           "when": "view == gitBranches.branches && viewItem == localBranch",
           "group": "1_checkout@2"
         },
@@ -233,7 +234,7 @@
           "group": "2_integrate@3"
         },
         {
-          "command": "gitBranches.checkoutAndRebase",
+          "command": "gitBranches.createFrom",
           "when": "view == gitBranches.branches && viewItem == localBranch",
           "group": "2_integrate@4"
         },
