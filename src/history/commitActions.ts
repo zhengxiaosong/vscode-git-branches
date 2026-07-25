@@ -9,8 +9,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { Repository } from '../gitApi';
-import { execFileAsync, getGitPath, runGit } from './gitClient';
-import { confirm, withProgress } from './ui';
+import { execFileAsync, getGitPath, runGit } from '../git/gitClient';
+import { confirm, withProgress } from '../shared/ui';
 
 export async function exportPatches(repo: Repository, hashes: string[]): Promise<void> {
     if (hashes.length === 0) { return; }

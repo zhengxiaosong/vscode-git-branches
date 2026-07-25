@@ -6,7 +6,7 @@
 // renderer and HTML escaping.
 
 import * as vscode from 'vscode';
-import { escapeHtml } from './ui';
+import { escapeHtml } from '../shared/html';
 import { CommitData, RowLayout, renderCommitRows } from './graph';
 
 type GraphPos = 'left' | 'right' | 'off';

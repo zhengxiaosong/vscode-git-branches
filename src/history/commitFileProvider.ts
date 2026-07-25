@@ -11,7 +11,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { GitApi, Repository } from '../gitApi';
-import { EMPTY_TREE_SHA, SHOW_MAX_BUFFER, execFileAsync, getGitPath } from './gitClient';
+import { EMPTY_TREE_SHA, SHOW_MAX_BUFFER, execFileAsync, getGitPath } from '../git/gitClient';
 
 // Custom scheme so we have full control over content resolution.
 // Built-in `git:` scheme's behavior for refs that don't contain the file is

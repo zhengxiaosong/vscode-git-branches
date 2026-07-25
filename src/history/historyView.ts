@@ -6,9 +6,13 @@
 // `context`/`gitApi` are injected via the constructor; everything else comes
 // from the sibling modules.
 
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { GitApi, Repository } from '../gitApi';
-import { execFileAsync, getChangedFiles, getChangedFilesBetween, getCommitDiff, getGitPath } from './gitClient';
+import type { BranchItem } from '../branchTreeProvider';
+import { findRepoForFile } from '../shared/ui';
+
+import { execFileAsync, getChangedFiles, getChangedFilesBetween, getCommitDiff, getGitPath } from '../git/gitClient';
 import { CommitData, LANE_W, RowLayout, computeLayout, createLayoutState, renderCommitRows } from './graph';
 import { HistoryUiState, buildHistoryHtml, errorHistoryHtml, placeholderHistoryHtml, readHistoryUiState, writeHistoryUiState } from './historyHtml';
 import { openCommitFileDiff, openRangeFileDiff } from './commitFileProvider';
@@ -285,4 +289,53 @@ export class HistoryViewProvider implements vscode.WebviewViewProvider {
             }
         }
     }
+}
+
+/**
+ * Wire up the docked Git History WebviewView provider plus the two commands that
+ * drive it (`openHistory` from the branches/tags tree, `openFileHistory` from the
+ * editor / explorer). The provider instance is created once and reused by both
+ * commands so `show()` always talks to the resolved webview.
+ */
+export function registerHistoryView(context: vscode.ExtensionContext, gitApi: GitApi): void {
+    const historyView = new HistoryViewProvider(context, gitApi);
+    context.subscriptions.push(
+        vscode.window.registerWebviewViewProvider(HISTORY_VIEW_TYPE, historyView, {
+            webviewOptions: { retainContextWhenHidden: true },
+        })
+    );
+
+    context.subscriptions.push(
+        vscode.commands.registerCommand('gitBranches.openHistory', async (item?: BranchItem) => {
+            if (!item) { return; }
+            await historyView.show(item.repo, item.ref.name ?? '', undefined);
+        })
+    );
+
+    // Open the bottom-panel history scoped to a single file. Surfaced on the
+    // editor right-click menu (and the Explorer right-click menu). When invoked
+    // from a menu, VS Code passes the resource Uri as the argument; fall back to
+    // the active editor for command-palette use.
+    context.subscriptions.push(
+        vscode.commands.registerCommand('gitBranches.openFileHistory', async (arg?: unknown) => {
+            const uri = (arg instanceof vscode.Uri ? arg : undefined)
+                ?? vscode.window.activeTextEditor?.document.uri;
+            if (!uri || uri.scheme !== 'file') {
+                vscode.window.showWarningMessage('Open a file on disk first to view its git history.');
+                return;
+            }
+            const repo = findRepoForFile(gitApi.repositories, uri);
+            if (!repo) {
+                vscode.window.showWarningMessage('This file is not inside an open git repository.');
+                return;
+            }
+            const rel = path.relative(repo.rootUri.fsPath, uri.fsPath).replace(/\\/g, '/');
+            if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+                vscode.window.showWarningMessage('This file is not inside an open git repository.');
+                return;
+            }
+            const ref = repo.state.HEAD?.name ?? 'HEAD';
+            await historyView.show(repo, ref, rel);
+        })
+    );
 }

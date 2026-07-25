@@ -5,7 +5,7 @@
 // `renderCommitRows` turn that layout into the SVG + table rows shown in the
 // history webview. Pure: no vscode or git dependency, only `./ui` for HTML helpers.
 
-import { escapeHtml, renderRefs } from './ui';
+import { escapeHtml, renderRefs } from '../shared/html';
 
 const GRAPH_COLORS = ['#61afef', '#98c379', '#e5c07b', '#e06c75', '#c678dd', '#56b6c2', '#d19a66'];
 export const LANE_W = 14;

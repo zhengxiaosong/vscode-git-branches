@@ -20,24 +20,35 @@ Note: `esbuild` does not type-check — always run `npm run typecheck` before co
 
 ## Architecture
 
-Four-file source tree under `src/`. The entry point `extension.ts` wires three collaborators created on activation:
+Source tree under `src/`, organized by layer and feature:
 
+- **`extension.ts`** — entry point. Calls `registerCommands(context, gitApi, refresh, hiddenRepos)` on activation.
 - **`gitApi.ts`** — typed shim over the built-in `vscode.git` extension API (v1). Re-declares `Ref` / `Branch` / `Repository` / `GitApi` because VS Code's git extension does not ship its types. Some methods used at runtime (`renameBranch`, `tag`, `deleteTag`, `setTrackingBranch`) exist on the implementation but are not in the typed surface — call sites cast to `any`.
-- **`branchTreeProvider.ts`** — `BranchesProvider` and `TagProvider` (both extend `AbstractProvider`), plus `HiddenRepos` (per-workspace memento for hidden repo paths) and the `TreeItem` subclasses. `AbstractProvider` debounces repo state changes (50ms) and attaches/detaches listeners on `onDidOpenRepository`/`onDidCloseRepository`.
-- **`commands.ts`** — registers every `gitBranches.*` command listed in `package.json` `contributes.commands`. Also contains the branch-history webview (SVG lane graph renderer) used by `gitBranches.openHistory`.
+- **`git/gitClient.ts`** — the **single source** for git-binary access: `getGitPath()`, `execFileAsync`, `runGit()`, `parseRemoteBranch()`, and the diff "data layer" (`getChangedFiles`, `getCommitDiff`, `getStashList`, `parseUnifiedDiff`, …). No other module re-implements these — `branchTreeProvider.ts` imports `getGitPath`/`execFileAsync` from here.
+- **`tree/branchTreeProvider.ts`** — `BranchesProvider` and `TagProvider` (both extend `AbstractProvider`), `HiddenRepos` (per-workspace memento for hidden repo paths), and the `TreeItem` subclasses. `AbstractProvider` debounces repo state changes (50ms) and attaches/detaches listeners.
+- **`shared/ui.ts`** — VS Code UI helpers shared across command modules: `pickRepo`, `findRepoForFile`, `confirm`, `withProgress`, `setRefresh`, `triggerRefresh`. (Pure HTML helpers live in `shared/html.ts` so vscode-free code never imports `vscode`.)
+- **`shared/html.ts`** — pure, vscode-free HTML string helpers (`escapeHtml`, `renderRefs`).
+- **`commands/`** — command registration, split by concern:
+  - `index.ts` — thin hub. Calls `setRefresh(refresh)` and delegates to the group registrars below via a shared `reg` helper (type defined in `context.ts`). Also registers the commit-file virtual document provider.
+  - `branches.ts` — local/remote branch commands.
+  - `tags.ts` — tag commands (checkout/push/delete/create).
+  - `stash.ts` — stash commands (global).
+  - `global.ts` — toolbar / multi-repo-visibility commands (fetchAll, createBranch, refresh, hide/show repository).
+  - `compare.ts` — `openComparePanel` (used by `branches.compareWithCurrent`).
+- **`history/`** — the docked Git History webview feature (self-contained): `historyView.ts` (provider + `registerHistoryView`, which wires `gitBranches.openHistory` / `gitBranches.openFileHistory` and registers the `gitBranches.historyView` WebviewView), `historyHtml.ts` (HTML builders + UI state), `graph.ts` (SVG lane graph), `commitActions.ts`, `commitFileProvider.ts` (virtual file docs + diff openers).
 
 ### Two paths for git operations
 
 This is the central architectural decision and the source of most subtlety in the code:
 
 1. **`vscode.git` API methods** (`repo.checkout`, `repo.merge`, `repo.push`, `repo.pull`, `repo.fetch`, `repo.createBranch`, `repo.deleteBranch`, `repo.getBranches`, `repo.getRefs`) — preferred where available.
-2. **`execFile` against the `git` binary** via the `runGit` helper in `commands.ts` — used for everything the public API doesn't expose: rebase, cherry-pick, rename, stash, delete remote branch, tags, merge strategies (`--squash`, `--no-ff`), `for-each-ref`, `ls-remote`, etc.
+2. **`execFile` against the `git` binary** via the `runGit` helper in `git/gitClient.ts` — used for everything the public API doesn't expose: rebase, cherry-pick, rename, stash, delete remote branch, tags, merge strategies (`--squash`, `--no-ff`), `for-each-ref`, `ls-remote`, etc.
 
-The git binary path comes from `vscode.workspace.getConfiguration('git').get('path')` (helper `getGitPath()` is duplicated in `commands.ts` and `branchTreeProvider.ts`). After any `execFile` git operation, callers invoke `vscode.commands.executeCommand('git.refresh')` so the built-in extension's cached state stays consistent — `runGit()` does this automatically.
+The git binary path comes from `vscode.workspace.getConfiguration('git').get('path')` (helper `getGitPath()` lives in `git/gitClient.ts`; there is no longer a second copy in `branchTreeProvider.ts`). After any `execFile` git operation, callers invoke `vscode.commands.executeCommand('git.refresh')` so the built-in extension's cached state stays consistent — `runGit()` does this automatically.
 
 ### Refresh flow
 
-`extension.ts` exposes a single `refresh()` closure to `registerCommands`. It calls `git.refresh`, waits 500ms for the built-in extension to update, then calls `invalidate()` on both providers. The `withProgress(title, fn)` wrapper in `commands.ts` runs an operation under a progress notification, awaits `_refresh?.()` on success, and shows the error's `stderr` (if any) otherwise. **All command handlers should use `withProgress` for any git operation** — it is the unified place that ties errors, progress UI, and refresh together.
+`extension.ts` exposes a single `refresh()` closure to `registerCommands`. It calls `git.refresh`, waits 500ms for the built-in extension to update, then calls `invalidate()` on both providers. The `withProgress(title, fn)` wrapper in `shared/ui.ts` runs an operation under a progress notification, awaits `_refresh?.()` on success, and shows the error's `stderr` (if any) otherwise. **All command handlers should use `withProgress` for any git operation** — it is the unified place that ties errors, progress UI, and refresh together.
 
 ### Provider quirks worth knowing
 

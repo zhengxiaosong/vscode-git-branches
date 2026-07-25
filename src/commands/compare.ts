@@ -8,8 +8,8 @@
 import * as vscode from 'vscode';
 import { BranchItem } from '../branchTreeProvider';
 import { Repository } from '../gitApi';
-import { ChangedFile, execFileAsync, getGitPath, parseNameStatusOutput } from './gitClient';
-import { openCompareWithWorktree } from './commitFileProvider';
+import { ChangedFile, execFileAsync, getGitPath, parseNameStatusOutput } from '../git/gitClient';
+import { openCompareWithWorktree } from '../history/commitFileProvider';
 
 export async function openComparePanel(repo: Repository, item: BranchItem): Promise<void> {
     const head = repo.state.HEAD?.name;

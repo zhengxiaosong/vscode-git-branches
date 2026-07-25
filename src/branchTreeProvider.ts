@@ -1,13 +1,6 @@
 import * as vscode from 'vscode';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { Branch, GitApi, Ref, Repository } from './gitApi';
-
-const execFileAsync = promisify(execFile);
-
-function getGitPath(): string {
-    return vscode.workspace.getConfiguration('git').get<string>('path') || 'git';
-}
+import { execFileAsync, getGitPath } from './git/gitClient';
 
 // ---- Tree node types ----
 
