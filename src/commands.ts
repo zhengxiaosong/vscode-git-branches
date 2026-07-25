@@ -433,6 +433,42 @@ function writeHistoryUiState(context: vscode.ExtensionContext, patch: Partial<Hi
     return context.workspaceState.update(HISTORY_UI_STATE_KEY, { ...current, ...patch });
 }
 
+// Shown in the bottom-panel history view before any branch has been selected.
+function placeholderHistoryHtml(cspSource: string): string {
+    const csp = `default-src 'none'; style-src ${cspSource} 'unsafe-inline';`;
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="${csp}">
+<style>
+html, body { height: 100%; margin: 0; }
+body {
+    font-family: var(--vscode-font-family, sans-serif);
+    color: var(--vscode-descriptionForeground);
+    background: var(--vscode-editor-background);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px; text-align: center; padding: 24px; line-height: 1.6;
+}
+strong { color: var(--vscode-foreground); }
+</style></head>
+<body><div>No branch selected yet.<br>Right-click a branch in the <strong>Branches</strong> view and choose <strong>View History</strong> to render its commit graph here.</div></body></html>`;
+}
+
+// Shown when loading a branch's history fails (mirrors the previous panel.dispose() error path).
+function errorHistoryHtml(cspSource: string, message: string): string {
+    const csp = `default-src 'none'; style-src ${cspSource} 'unsafe-inline';`;
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="${csp}">
+<style>
+html, body { height: 100%; margin: 0; }
+body {
+    font-family: var(--vscode-font-family, sans-serif);
+    color: var(--vscode-errorForeground);
+    background: var(--vscode-editor-background);
+    font-size: 12px; padding: 16px; white-space: pre-wrap; word-break: break-word;
+}
+</style></head>
+<body>Failed to load history:\n${escapeHtml(message)}</body></html>`;
+}
+
 function buildHistoryHtml(
     commits: CommitData[], layouts: RowLayout[], ref: string, cspSource: string,
     svgWidth: number, hasMore: boolean, scope: string, branches: string[],
@@ -2779,28 +2815,82 @@ export function registerCommands(
         await hiddenRepos.show(picked.fsPath);
     }));
 
-    // ---- Branch history ----
+    // ---- Branch history (renders into the bottom-panel webview view) ----
 
-    reg('gitBranches.openHistory', async (item?) => {
-        if (!item) { return; }
-        await openHistoryPanel(item.repo, item.ref.name ?? '', undefined);
-    });
+    const HISTORY_VIEW_TYPE = 'gitBranches.historyView';
 
-    async function openHistoryPanel(repo: Repository, fullRef: string, filePath?: string): Promise<void> {
-        const PAGE_SIZE = 200;
-        const SEP = '\x01';
-        const ALL_SENTINEL = '__ALL__';
+    // Hosts the branch-history commit graph as a docked WebviewView in the
+    // bottom panel (alongside Terminal / Output / Problems). The view is reused
+    // across invocations: each "View History" call re-scopes the same view
+    // instead of opening a new editor tab.
+    class HistoryViewProvider implements vscode.WebviewViewProvider {
+        private static readonly PAGE_SIZE = 200;
+        private static readonly SEP = '\x01';
+        private static readonly ALL_SENTINEL = '__ALL__';
 
-        async function listLocalBranches(): Promise<string[]> {
+        private view?: vscode.WebviewView;
+        private pending?: { repo: Repository; fullRef: string; filePath?: string };
+
+        // Active session state (reset whenever loadSession() targets a new scope).
+        private repo?: Repository;
+        private fullRef = '';
+        private filePath: string | undefined;
+        private scope = '';
+        private layoutState = createLayoutState();
+        private loadedCount = 0;
+        private currentSvgWidth = LANE_W;
+
+        resolveWebviewView(webviewView: vscode.WebviewView): void {
+            this.view = webviewView;
+            webviewView.webview.options = { enableScripts: true };
+            webviewView.webview.onDidReceiveMessage(
+                (msg) => { void this.handleMessage(msg); },
+                undefined,
+                context.subscriptions,
+            );
+            webviewView.onDidDispose(() => { this.view = undefined; }, undefined, context.subscriptions);
+
+            if (this.pending) {
+                const p = this.pending;
+                this.pending = undefined;
+                void this.loadSession(p.repo, p.fullRef, p.filePath);
+            } else {
+                webviewView.webview.html = placeholderHistoryHtml(webviewView.webview.cspSource);
+            }
+        }
+
+        // Called by the "View History" command. Reveals the docked view and
+        // (re)scopes it to the requested branch / file.
+        async show(repo: Repository, fullRef: string, filePath?: string): Promise<void> {
+            if (this.view) {
+                this.view.show(true);
+                await this.loadSession(repo, fullRef, filePath);
+                return;
+            }
+            // Not yet rendered: stash the request, then reveal the view. VS Code
+            // then fires resolveWebviewView(), which consumes the stashed request.
+            this.pending = { repo, fullRef, filePath };
             try {
-                const branches = await repo.getBranches({ remote: false });
+                await vscode.commands.executeCommand(`${HISTORY_VIEW_TYPE}.focus`);
+            } catch {
+                await vscode.commands.executeCommand('workbench.view.extension.gitBranches-history');
+            }
+        }
+
+        private async listLocalBranches(): Promise<string[]> {
+            if (!this.repo) { return []; }
+            try {
+                const branches = await this.repo.getBranches({ remote: false });
                 return branches.map(b => b.name).filter((n): n is string => !!n).sort();
             } catch {
                 return [];
             }
         }
 
-        async function fetchCommits(scope: string, skip: number, count: number): Promise<CommitData[]> {
+        private async fetchCommits(scope: string, skip: number, count: number): Promise<CommitData[]> {
+            if (!this.repo) { return []; }
+            const SEP = HistoryViewProvider.SEP;
+            const ALL_SENTINEL = HistoryViewProvider.ALL_SENTINEL;
             const args = [
                 'log', '--topo-order',
                 `--skip=${skip}`,
@@ -2812,8 +2902,8 @@ export function registerCommands(
             } else {
                 args.push(scope);
             }
-            if (filePath) { args.push('--', filePath); }
-            const { stdout } = await execFileAsync(getGitPath(), args, { cwd: repo.rootUri.fsPath, maxBuffer: 64 * 1024 * 1024 });
+            if (this.filePath) { args.push('--', this.filePath); }
+            const { stdout } = await execFileAsync(getGitPath(), args, { cwd: this.repo.rootUri.fsPath, maxBuffer: 64 * 1024 * 1024 });
             return stdout.trim().split('\n').filter(Boolean).map(line => {
                 const parts = line.split(SEP);
                 return {
@@ -2828,166 +2918,186 @@ export function registerCommands(
             });
         }
 
-        const panel = vscode.window.createWebviewPanel(
-            'gitBranchHistory',
-            `History: ${fullRef}`,
-            vscode.ViewColumn.Active,
-            { enableScripts: true, retainContextWhenHidden: true }
-        );
-
-        let layoutState = createLayoutState();
-        let loadedCount = 0;
-        let currentSvgWidth = LANE_W;
-        let scope: string = fullRef;
-
-        function bumpSvgWidth(layouts: RowLayout[]): void {
+        private bumpSvgWidth(layouts: RowLayout[]): void {
             const cols = Math.max(1, ...layouts.map(r => Math.max(r.topLanes.length, r.botLanes.length)));
-            currentSvgWidth = Math.max(currentSvgWidth, cols * LANE_W);
+            this.currentSvgWidth = Math.max(this.currentSvgWidth, cols * LANE_W);
         }
 
-        try {
-            const [first, branches] = await Promise.all([
-                fetchCommits(scope, 0, PAGE_SIZE),
-                listLocalBranches(),
-            ]);
-            const firstLayouts = computeLayout(first, layoutState);
-            bumpSvgWidth(firstLayouts);
-            loadedCount = first.length;
-            const hasMore = first.length === PAGE_SIZE;
+        // (Re)load the view with the history of `fullRef` (optionally a single file).
+        private async loadSession(repo: Repository, fullRef: string, filePath?: string): Promise<void> {
+            this.repo = repo;
+            this.fullRef = fullRef;
+            this.filePath = filePath;
+            this.scope = fullRef;
+            this.layoutState = createLayoutState();
+            this.currentSvgWidth = LANE_W;
+            this.loadedCount = 0;
 
-            const initialUi = readHistoryUiState(context);
-            panel.webview.html = buildHistoryHtml(
-                first, firstLayouts, fullRef, panel.webview.cspSource,
-                currentSvgWidth, hasMore, scope, branches, ALL_SENTINEL, initialUi
-            );
+            const view = this.view;
+            if (!view) { return; }
+            try {
+                const [first, branches] = await Promise.all([
+                    this.fetchCommits(this.scope, 0, HistoryViewProvider.PAGE_SIZE),
+                    this.listLocalBranches(),
+                ]);
+                const firstLayouts = computeLayout(first, this.layoutState);
+                this.bumpSvgWidth(firstLayouts);
+                this.loadedCount = first.length;
+                const hasMore = first.length === HistoryViewProvider.PAGE_SIZE;
 
-            panel.webview.onDidReceiveMessage(async (msg) => {
-                if (msg?.type === 'selectCommit') {
-                    try {
-                        const files = await getChangedFiles(repo, msg.hash, msg.parent);
-                        panel.webview.postMessage({ type: 'files', hash: msg.hash, files });
-                    } catch (e: any) {
-                        panel.webview.postMessage({ type: 'files', hash: msg.hash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
-                    }
-                } else if (msg?.type === 'selectCommitDiff') {
-                    try {
-                        const files = await getCommitDiff(repo, msg.hash, msg.parent);
-                        panel.webview.postMessage({ type: 'commitDiff', hash: msg.hash, files });
-                    } catch (e: any) {
-                        panel.webview.postMessage({ type: 'commitDiff', hash: msg.hash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
-                    }
-                } else if (msg?.type === 'openCommitDiffTab') {
-                    try {
-                        const files = await getCommitDiff(repo, msg.hash, msg.parent);
-                        const diffPanel = vscode.window.createWebviewPanel(
-                            'gitBranchCommitDiff',
-                            `Commit: ${String(msg.display ?? msg.hash)}`,
-                            vscode.ViewColumn.Active,
-                            { enableScripts: true, retainContextWhenHidden: true }
-                        );
-                        diffPanel.webview.html = buildCommitDiffHtml(
-                            String(msg.display ?? msg.hash),
-                            String(msg.subject ?? ''),
-                            String(msg.parentDisplay ?? msg.parent ?? ''),
-                            files,
-                            diffPanel.webview.cspSource
-                        );
-                    } catch (e: any) {
-                        vscode.window.showErrorMessage('Failed to open commit diff: ' + String(e.stderr ?? e.message ?? e).trim());
-                    }
-                } else if (msg?.type === 'selectRange') {
-                    try {
-                        const files = await getChangedFilesBetween(repo, msg.fromHash, msg.toHash);
-                        panel.webview.postMessage({ type: 'rangeFiles', fromHash: msg.fromHash, toHash: msg.toHash, files });
-                    } catch (e: any) {
-                        panel.webview.postMessage({ type: 'rangeFiles', fromHash: msg.fromHash, toHash: msg.toHash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
-                    }
-                } else if (msg?.type === 'openFile') {
-                    if (msg.fromHash && msg.toHash) {
-                        await openRangeFileDiff(repo, msg.fromHash, msg.toHash, msg.status, msg.path, msg.oldPath);
-                    } else {
-                        await openCommitFileDiff(gitApi, repo, msg.hash, msg.parent, msg.status, msg.path, msg.oldPath);
-                    }
-                } else if (msg?.type === 'loadMore') {
-                    try {
-                        const next = await fetchCommits(scope, loadedCount, PAGE_SIZE);
-                        const nextLayouts = computeLayout(next, layoutState);
-                        bumpSvgWidth(nextLayouts);
-                        loadedCount += next.length;
-                        panel.webview.postMessage({
-                            type: 'moreCommits',
-                            rowsHtml: renderCommitRows(next, nextLayouts, currentSvgWidth),
-                            svgWidth: currentSvgWidth,
-                            added: next.length,
-                            hasMore: next.length === PAGE_SIZE,
-                        });
-                    } catch (e: any) {
-                        panel.webview.postMessage({
-                            type: 'loadMoreError',
-                            error: String(e.stderr ?? e.message ?? e).trim(),
-                        });
-                    }
-                } else if (msg?.type === 'setScope') {
-                    const newScope = String(msg.scope ?? '');
-                    if (!newScope || newScope === scope) { return; }
-                    try {
-                        scope = newScope;
-                        layoutState = createLayoutState();
-                        currentSvgWidth = LANE_W;
-                        loadedCount = 0;
-                        const page = await fetchCommits(scope, 0, PAGE_SIZE);
-                        const pageLayouts = computeLayout(page, layoutState);
-                        bumpSvgWidth(pageLayouts);
-                        loadedCount = page.length;
-                        panel.webview.postMessage({
-                            type: 'resetCommits',
-                            scope,
-                            rowsHtml: renderCommitRows(page, pageLayouts, currentSvgWidth),
-                            svgWidth: currentSvgWidth,
-                            loadedCount,
-                            hasMore: page.length === PAGE_SIZE,
-                        });
-                    } catch (e: any) {
-                        panel.webview.postMessage({
-                            type: 'loadMoreError',
-                            error: String(e.stderr ?? e.message ?? e).trim(),
-                        });
-                    }
-                } else if (msg?.type === 'saveUiState') {
-                    const patch = msg.patch ?? {};
-                    const sanitized: Partial<HistoryUiState> = {};
-                    if (patch.graphPos === 'left' || patch.graphPos === 'right' || patch.graphPos === 'off') {
-                        sanitized.graphPos = patch.graphPos;
-                    }
-                    if (typeof patch.bottomFlex === 'string') {
-                        sanitized.bottomFlex = patch.bottomFlex;
-                    }
-                    if (Object.keys(sanitized).length > 0) {
-                        await writeHistoryUiState(context, sanitized);
-                    }
-                } else if (msg?.type === 'openFileHistory') {
-                    // Recursively open a new panel scoped to a single file.
-                    const ref = (scope === ALL_SENTINEL ? fullRef : scope) || fullRef;
-                    const fp = msg.filePath ?? msg.path;
-                    if (fp) { await openHistoryPanel(repo, ref, String(fp)); }
-                } else if (msg?.type === 'commitAction') {
-                    await handleCommitAction(repo, msg);
-                } else if (msg?.type === 'exportPatch') {
-                    const hashes = Array.isArray(msg.hashes) ? msg.hashes.map(String).filter(Boolean) : [];
-                    await exportPatches(repo, hashes);
-                } else if (msg?.type === 'copyHashes') {
-                    const hashes = Array.isArray(msg.hashes) ? msg.hashes.map(String).filter(Boolean) : [];
-                    if (hashes.length > 0) {
-                        await vscode.env.clipboard.writeText(hashes.join('\n'));
-                        vscode.window.showInformationMessage(`Copied ${hashes.length} commit hash(es).`);
-                    }
+                const initialUi = readHistoryUiState(context);
+                view.webview.html = buildHistoryHtml(
+                    first, firstLayouts, this.fullRef, view.webview.cspSource,
+                    this.currentSvgWidth, hasMore, this.scope, branches,
+                    HistoryViewProvider.ALL_SENTINEL, initialUi, this.filePath,
+                );
+            } catch (e: any) {
+                view.webview.html = errorHistoryHtml(view.webview.cspSource, String(e.stderr ?? e.message ?? e).trim());
+            }
+        }
+
+        private async handleMessage(msg: any): Promise<void> {
+            const view = this.view;
+            const repo = this.repo;
+            if (!view || !repo) { return; }
+            const PAGE_SIZE = HistoryViewProvider.PAGE_SIZE;
+            const ALL_SENTINEL = HistoryViewProvider.ALL_SENTINEL;
+
+            if (msg?.type === 'selectCommit') {
+                try {
+                    const files = await getChangedFiles(repo, msg.hash, msg.parent);
+                    view.webview.postMessage({ type: 'files', hash: msg.hash, files });
+                } catch (e: any) {
+                    view.webview.postMessage({ type: 'files', hash: msg.hash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
                 }
-            }, undefined, context.subscriptions);
-        } catch (e: any) {
-            vscode.window.showErrorMessage(String(e.stderr ?? e.message ?? e).trim());
-            panel.dispose();
+            } else if (msg?.type === 'selectCommitDiff') {
+                try {
+                    const files = await getCommitDiff(repo, msg.hash, msg.parent);
+                    view.webview.postMessage({ type: 'commitDiff', hash: msg.hash, files });
+                } catch (e: any) {
+                    view.webview.postMessage({ type: 'commitDiff', hash: msg.hash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
+                }
+            } else if (msg?.type === 'openCommitDiffTab') {
+                // Commit diffs still open as an editor tab (double-click behaviour).
+                try {
+                    const files = await getCommitDiff(repo, msg.hash, msg.parent);
+                    const diffPanel = vscode.window.createWebviewPanel(
+                        'gitBranchCommitDiff',
+                        `Commit: ${String(msg.display ?? msg.hash)}`,
+                        vscode.ViewColumn.Active,
+                        { enableScripts: true, retainContextWhenHidden: true }
+                    );
+                    diffPanel.webview.html = buildCommitDiffHtml(
+                        String(msg.display ?? msg.hash),
+                        String(msg.subject ?? ''),
+                        String(msg.parentDisplay ?? msg.parent ?? ''),
+                        files,
+                        diffPanel.webview.cspSource
+                    );
+                } catch (e: any) {
+                    vscode.window.showErrorMessage('Failed to open commit diff: ' + String(e.stderr ?? e.message ?? e).trim());
+                }
+            } else if (msg?.type === 'selectRange') {
+                try {
+                    const files = await getChangedFilesBetween(repo, msg.fromHash, msg.toHash);
+                    view.webview.postMessage({ type: 'rangeFiles', fromHash: msg.fromHash, toHash: msg.toHash, files });
+                } catch (e: any) {
+                    view.webview.postMessage({ type: 'rangeFiles', fromHash: msg.fromHash, toHash: msg.toHash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
+                }
+            } else if (msg?.type === 'openFile') {
+                if (msg.fromHash && msg.toHash) {
+                    await openRangeFileDiff(repo, msg.fromHash, msg.toHash, msg.status, msg.path, msg.oldPath);
+                } else {
+                    await openCommitFileDiff(gitApi, repo, msg.hash, msg.parent, msg.status, msg.path, msg.oldPath);
+                }
+            } else if (msg?.type === 'loadMore') {
+                try {
+                    const next = await this.fetchCommits(this.scope, this.loadedCount, PAGE_SIZE);
+                    const nextLayouts = computeLayout(next, this.layoutState);
+                    this.bumpSvgWidth(nextLayouts);
+                    this.loadedCount += next.length;
+                    view.webview.postMessage({
+                        type: 'moreCommits',
+                        rowsHtml: renderCommitRows(next, nextLayouts, this.currentSvgWidth),
+                        svgWidth: this.currentSvgWidth,
+                        added: next.length,
+                        hasMore: next.length === PAGE_SIZE,
+                    });
+                } catch (e: any) {
+                    view.webview.postMessage({
+                        type: 'loadMoreError',
+                        error: String(e.stderr ?? e.message ?? e).trim(),
+                    });
+                }
+            } else if (msg?.type === 'setScope') {
+                const newScope = String(msg.scope ?? '');
+                if (!newScope || newScope === this.scope) { return; }
+                try {
+                    this.scope = newScope;
+                    this.layoutState = createLayoutState();
+                    this.currentSvgWidth = LANE_W;
+                    this.loadedCount = 0;
+                    const page = await this.fetchCommits(this.scope, 0, PAGE_SIZE);
+                    const pageLayouts = computeLayout(page, this.layoutState);
+                    this.bumpSvgWidth(pageLayouts);
+                    this.loadedCount = page.length;
+                    view.webview.postMessage({
+                        type: 'resetCommits',
+                        scope: this.scope,
+                        rowsHtml: renderCommitRows(page, pageLayouts, this.currentSvgWidth),
+                        svgWidth: this.currentSvgWidth,
+                        loadedCount: this.loadedCount,
+                        hasMore: page.length === PAGE_SIZE,
+                    });
+                } catch (e: any) {
+                    view.webview.postMessage({
+                        type: 'loadMoreError',
+                        error: String(e.stderr ?? e.message ?? e).trim(),
+                    });
+                }
+            } else if (msg?.type === 'saveUiState') {
+                const patch = msg.patch ?? {};
+                const sanitized: Partial<HistoryUiState> = {};
+                if (patch.graphPos === 'left' || patch.graphPos === 'right' || patch.graphPos === 'off') {
+                    sanitized.graphPos = patch.graphPos;
+                }
+                if (typeof patch.bottomFlex === 'string') {
+                    sanitized.bottomFlex = patch.bottomFlex;
+                }
+                if (Object.keys(sanitized).length > 0) {
+                    await writeHistoryUiState(context, sanitized);
+                }
+            } else if (msg?.type === 'openFileHistory') {
+                // Re-scope this same docked view to a single file's history.
+                const ref = (this.scope === ALL_SENTINEL ? this.fullRef : this.scope) || this.fullRef;
+                const fp = msg.filePath ?? msg.path;
+                if (fp) { await this.show(repo, ref, String(fp)); }
+            } else if (msg?.type === 'commitAction') {
+                await handleCommitAction(repo, msg);
+            } else if (msg?.type === 'exportPatch') {
+                const hashes = Array.isArray(msg.hashes) ? msg.hashes.map(String).filter(Boolean) : [];
+                await exportPatches(repo, hashes);
+            } else if (msg?.type === 'copyHashes') {
+                const hashes = Array.isArray(msg.hashes) ? msg.hashes.map(String).filter(Boolean) : [];
+                if (hashes.length > 0) {
+                    await vscode.env.clipboard.writeText(hashes.join('\n'));
+                    vscode.window.showInformationMessage(`Copied ${hashes.length} commit hash(es).`);
+                }
+            }
         }
     }
+
+    const historyView = new HistoryViewProvider();
+    context.subscriptions.push(
+        vscode.window.registerWebviewViewProvider(HISTORY_VIEW_TYPE, historyView, {
+            webviewOptions: { retainContextWhenHidden: true },
+        }),
+    );
+
+    reg('gitBranches.openHistory', async (item?) => {
+        if (!item) { return; }
+        await historyView.show(item.repo, item.ref.name ?? '', undefined);
+    });
 
     async function exportPatches(repo: Repository, hashes: string[]): Promise<void> {
         if (hashes.length === 0) { return; }

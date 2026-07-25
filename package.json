@@ -28,6 +28,15 @@
   "activationEvents": [],
   "main": "./out/extension.js",
   "contributes": {
+    "viewsContainers": {
+      "panel": [
+        {
+          "id": "gitBranches-history",
+          "title": "Git History",
+          "icon": "images/history.svg"
+        }
+      ]
+    },
     "views": {
       "scm": [
         {
@@ -38,6 +47,14 @@
         {
           "id": "gitBranches.tags",
           "name": "Tags",
+          "when": "gitOpenRepositoryCount > 0"
+        }
+      ],
+      "gitBranches-history": [
+        {
+          "type": "webview",
+          "id": "gitBranches.historyView",
+          "name": "History",
           "when": "gitOpenRepositoryCount > 0"
         }
       ]
