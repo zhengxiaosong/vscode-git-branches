@@ -60,11 +60,11 @@
       ]
     },
     "commands": [
-      { "command": "gitBranches.update",              "title": "Update Branch" },
       { "command": "gitBranches.checkout",           "title": "Checkout" },
+      { "command": "gitBranches.checkoutAndRebase",  "title": "Checkout and Rebase onto Current" },
+      { "command": "gitBranches.update",              "title": "Update Branch" },
       { "command": "gitBranches.merge",              "title": "Merge into Current..." },
       { "command": "gitBranches.rebase",             "title": "Rebase onto This Branch" },
-      { "command": "gitBranches.checkoutAndRebase",  "title": "Checkout and Rebase onto Current" },
       { "command": "gitBranches.cherryPick",         "title": "Cherry-pick Tip Commit" },
       { "command": "gitBranches.rename",             "title": "Rename Branch" },
       { "command": "gitBranches.push",               "title": "Push" },
@@ -92,7 +92,8 @@
       { "command": "gitBranches.hideRepository", "title": "Hide Repository" },
       { "command": "gitBranches.showHiddenRepository", "title": "Show Hidden Repository...", "icon": "$(eye)" },
       { "command": "gitBranches.showInBranchesView", "title": "Show in Git Branches" },
-      { "command": "gitBranches.refresh",        "title": "Refresh",      "icon": "$(refresh)" }
+      { "command": "gitBranches.refresh",        "title": "Refresh",      "icon": "$(refresh)" },
+      { "command": "gitBranches.updateAllBranches", "title": "Update All Branches", "icon": "$(sync)" }
     ],
     "menus": {
       "view/title": [
@@ -105,6 +106,11 @@
           "command": "gitBranches.refresh",
           "when": "view == gitBranches.branches || view == gitBranches.tags",
           "group": "navigation@3"
+        },
+        {
+          "command": "gitBranches.updateAllBranches",
+          "when": "view == gitBranches.branches",
+          "group": "navigation@4"
         },
         {
           "command": "gitBranches.createTag",
@@ -144,26 +150,7 @@
           "when": "view == gitBranches.branches && viewItem == localGroup",
           "group": "1_actions@1"
         },
-        {
-          "command": "gitBranches.stash",
-          "when": "view == gitBranches.branches && viewItem == localGroup",
-          "group": "1_actions@2"
-        },
-        {
-          "command": "gitBranches.stashPop",
-          "when": "view == gitBranches.branches && viewItem == localGroup",
-          "group": "1_actions@3"
-        },
-        {
-          "command": "gitBranches.stashApply",
-          "when": "view == gitBranches.branches && viewItem == localGroup",
-          "group": "1_actions@4"
-        },
-        {
-          "command": "gitBranches.stashDrop",
-          "when": "view == gitBranches.branches && viewItem == localGroup",
-          "group": "1_actions@5"
-        },
+
 
         {
           "command": "gitBranches.fetchAll",
@@ -188,10 +175,26 @@
           "group": "1_sync@3"
         },
         {
-          "command": "gitBranches.createFrom",
+          "command": "gitBranches.stash",
           "when": "view == gitBranches.branches && viewItem == localBranchCurrent",
-          "group": "2_checkout@1"
+          "group": "2_actions@1"
         },
+        {
+          "command": "gitBranches.stashPop",
+          "when": "view == gitBranches.branches && viewItem == localBranchCurrent",
+          "group": "2_actions@2"
+        },
+        {
+          "command": "gitBranches.stashApply",
+          "when": "view == gitBranches.branches && viewItem == localBranchCurrent",
+          "group": "2_actions@3"
+        },
+        {
+          "command": "gitBranches.stashDrop",
+          "when": "view == gitBranches.branches && viewItem == localBranchCurrent",
+          "group": "2_actions@4"
+        },
+
         {
           "command": "gitBranches.rename",
           "when": "view == gitBranches.branches && viewItem == localBranchCurrent",

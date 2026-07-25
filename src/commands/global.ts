@@ -4,7 +4,7 @@
 import * as vscode from 'vscode';
 import { RepoItem } from '../branchTreeProvider';
 import type { RegisterCtx } from './context';
-import { findRepoForFile, pickRepo, triggerRefresh, withProgress } from '../shared/ui';
+import { confirm, findRepoForFile, pickRepo, triggerRefresh, withProgress } from '../shared/ui';
 import { runGit } from '../git/gitClient';
 
 export function registerGlobal(ctx: RegisterCtx): void {
@@ -21,6 +21,71 @@ export function registerGlobal(ctx: RegisterCtx): void {
                     vscode.window.showErrorMessage(`Fetch failed (${name}): ${msg}`);
                 }
             });
+        });
+    }));
+
+    context.subscriptions.push(vscode.commands.registerCommand('gitBranches.updateAllBranches', async () => {
+        const repos = gitApi.repositories;
+        if (repos.length === 0) { return; }
+        const ok = await confirm(
+            'Update every local branch to its upstream? This fetches all remotes and fast-forwards local branches (the current branch is pulled). Branches that diverged from upstream are skipped.',
+            'Update All'
+        );
+        if (!ok) { return; }
+
+        await withProgress('Updating all branches...', async () => {
+            let updated = 0;
+            const skipped: string[] = [];
+
+            for (const repo of repos) {
+                // 1. Fetch all remotes and prune stale tracking refs so local refs are current.
+                await runGit(repo, ['fetch', '--all', '--prune']);
+
+                const head = repo.state.HEAD;
+                const headName = head?.name;
+                const headUpstream = head?.upstream;
+
+                const branches = await repo.getBranches({ remote: false });
+                for (const b of branches) {
+                    const name = b.name;
+                    if (!name) { continue; }
+                    // The current branch's upstream is only reliable from repo.state.HEAD.
+                    const upstream = (name === headName && headUpstream) ? headUpstream : b.upstream;
+                    if (!upstream) { continue; }
+
+                    if (name === headName) {
+                        // Current branch: pull updates the working tree (merge/rebase).
+                        await repo.pull();
+                        updated++;
+                        continue;
+                    }
+
+                    // Non-current branch: fast-forward the local ref to its upstream
+                    // without touching the working tree. `remoteBranch:localBranch`.
+                    const remoteBranch = upstream.name.startsWith(upstream.remote + '/')
+                        ? upstream.name.slice(upstream.remote.length + 1)
+                        : upstream.name;
+                    try {
+                        await runGit(repo, ['fetch', upstream.remote, `${remoteBranch}:${name}`]);
+                        updated++;
+                    } catch (e: any) {
+                        const msg = String(e.stderr ?? e.message ?? e);
+                        if (msg.includes('non-fast-forward') || msg.includes('would not be a simple')) {
+                            skipped.push(name);
+                        } else {
+                            throw e;
+                        }
+                    }
+                }
+            }
+
+            if (skipped.length > 0) {
+                vscode.window.showWarningMessage(
+                    `Updated ${updated} branch(es). Skipped ${skipped.length} that diverged from upstream (local commits ahead): ${skipped.join(', ')}. Update them individually.`
+                );
+            } else {
+                vscode.window.showInformationMessage(`Updated ${updated} local branch(es) to latest.`);
+            }
         });
     }));
 
