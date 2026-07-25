@@ -1,8 +1,8 @@
-import * as vscode from 'vscode';
+import { execFile, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
-import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
+import * as vscode from 'vscode';
 import { BranchItem, HiddenRepos, RepoItem } from './branchTreeProvider';
 import { Branch, GitApi, Ref, Repository } from './gitApi';
 
@@ -410,10 +410,10 @@ function renderCommitRows(commits: CommitData[], layouts: RowLayout[], svgWidth:
         return `<tr class="commit-row" data-hash="${escapeHtml(c.hash)}" data-parent="${escapeHtml(parent)}" data-display="${escapeHtml(c.display)}" data-subject="${escapeHtml(c.subject)}" data-author="${escapeHtml(c.author)}">
   <td class="col-graph">${renderRowSvg(row, svgWidth)}</td>
   <td class="col-hash">${escapeHtml(c.display)}</td>
-  <td class="col-refs"${c.refs.trim() ? ` title="${escapeHtml(c.refs)}"` : ''}><div class="refs-inner">${renderRefs(c.refs)}</div></td>
   <td class="col-subject" title="${escapeHtml(c.subject)}">${escapeHtml(c.subject)}</td>
-  <td class="col-date">${escapeHtml(c.date)}</td>
   <td class="col-author">${escapeHtml(c.author)}</td>
+  <td class="col-date">${escapeHtml(c.date)}</td>
+  <td class="col-refs"><div class="refs-inner">${renderRefs(c.refs)}</div></td>
 </tr>`;
     }).join('');
 }
@@ -627,9 +627,9 @@ function buildHistoryHtml(
   /* Graph "right" — push the graph cell to the end via flex/order trick.
      Implemented in JS by moving the <td>/<th> DOM nodes, no CSS needed. */
   .col-hash   { color: #e5c07b; font-weight: bold; min-width: 7ch; }
-  .col-refs   { min-width: 80px; max-width: 150px; }
+  .col-refs   { min-width: 80px; max-width: 220px; }
   .col-refs .refs-inner { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .col-subject{ max-width: 460px; overflow: hidden; text-overflow: ellipsis; }
+  .col-subject{ max-width: 560px; overflow: hidden; text-overflow: ellipsis; }
   .col-date   { color: var(--vscode-descriptionForeground); min-width: 100px; text-align: right; padding-right: 14px; }
   .col-author { color: #61afef; min-width: 100px; }
   .ref-pill {
@@ -831,10 +831,10 @@ function buildHistoryHtml(
       <tr>
         <th id="graph-th" style="min-width:${svgWidth + 16}px"></th>
         <th>Hash</th>
-        <th>Refs</th>
         <th>Message</th>
-        <th style="text-align:right;padding-right:14px">Date</th>
         <th>Author</th>
+        <th style="text-align:right;padding-right:14px">Date</th>
+        <th>Refs</th>
       </tr>
     </thead>
     <tbody id="commits">${rows}</tbody>
@@ -2895,7 +2895,8 @@ export function registerCommands(
                 'log', '--topo-order',
                 `--skip=${skip}`,
                 `--max-count=${count}`,
-                `--pretty=format:%H${SEP}%h${SEP}%P${SEP}%D${SEP}%s${SEP}%cr${SEP}%an`,
+                `--date=format-local:%Y-%m-%d %H:%M`,
+                `--pretty=format:%H${SEP}%h${SEP}%P${SEP}%D${SEP}%s${SEP}%ad${SEP}%an`,
             ];
             if (scope === ALL_SENTINEL) {
                 args.push('--all');
