@@ -422,6 +422,39 @@ async function openCommitFileDiff(
     await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, label, { preview: true });
 }
 
+// "Compare with Current": left = other-branch version (read-only virtual doc),
+// right = the live working-tree file (editable file:// URI). Because the right
+// side is a real file you can edit it inline and use the built-in << / >>
+// transfer arrows to apply the other branch's changes onto the working tree.
+// If the file is absent locally (deleted in the working tree) the right side
+// falls back to a read-only empty virtual doc so the diff still renders.
+async function openCompareWithWorktree(
+    repo: Repository,
+    leftRef: string,
+    status: string,
+    filePath: string,
+    oldPath?: string,
+): Promise<void> {
+    const repoRoot = repo.rootUri.fsPath;
+    const leftPath = (status === 'R' || status === 'C') ? (oldPath ?? filePath) : filePath;
+    const leftUri = buildCommitFileUri(repoRoot, leftPath, leftRef, leftRef);
+
+    const absRight = path.join(repoRoot, filePath);
+    let rightUri: vscode.Uri;
+    try {
+        await fs.promises.access(absRight);
+        rightUri = vscode.Uri.file(absRight);
+    } catch {
+        rightUri = buildCommitFileUri(repoRoot, filePath, EMPTY_TREE_SHA, leftRef);
+    }
+
+    const shortL = leftRef === EMPTY_TREE_SHA ? '∅' : leftRef.substring(0, 8);
+    const label = (status === 'R' || status === 'C') && oldPath
+        ? `${oldPath} → ${filePath} (${shortL} ↔ working)`
+        : `${filePath} (${shortL} ↔ working)`;
+    await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, label, { preview: true });
+}
+
 function renderCommitRows(commits: CommitData[], layouts: RowLayout[], svgWidth: number): string {
     return commits.map((c, i) => {
         const row = layouts[i];
@@ -2132,171 +2165,62 @@ function buildCompareHtml(
 }
 
 async function openComparePanel(repo: Repository, item: BranchItem): Promise<void> {
-    const head = repo.state.HEAD?.name ?? 'HEAD';
-    const leftRef = item.ref.name!;
-    const cwd = repo.rootUri.fsPath;
+    const head = repo.state.HEAD?.name;
+    if (!head) {
+        vscode.window.showErrorMessage('No current branch.');
+        return;
+    }
+    const leftRef = item.ref.name;
+    if (!leftRef) {
+        vscode.window.showErrorMessage('Selected ref has no name.');
+        return;
+    }
 
-    // 1) List changed files (left = other branch, right = current working tree)
-    let nameStatus: ChangedFile[];
+    // Files differing between the other branch (left) and the WORKING TREE (right).
+    // The working tree is the editable right side, so changes can be applied inline.
+    let files: ChangedFile[];
     try {
         const { stdout } = await execFileAsync(
             getGitPath(),
             ['diff', '-M', '--name-status', leftRef],
-            { cwd }
+            { cwd: repo.rootUri.fsPath }
         );
-        nameStatus = parseNameStatusOutput(stdout);
+        files = parseNameStatusOutput(stdout);
     } catch (e: any) {
         vscode.window.showErrorMessage(String(e.stderr ?? e.message ?? e).trim());
         return;
     }
-    if (nameStatus.length === 0) {
+    if (files.length === 0) {
         vscode.window.showInformationMessage(`"${leftRef}" 与当前分支 "${head}" 没有差异。`);
         return;
     }
 
-    // 2) Fetch full unified diff (only the changed parts)
-    let patch = '';
-    try {
-        const { stdout } = await execFileAsync(
-            getGitPath(),
-            ['diff', '-M', '-U3', leftRef],
-            { cwd, maxBuffer: SHOW_MAX_BUFFER }
-        );
-        patch = stdout;
-    } catch (e: any) {
-        vscode.window.showErrorMessage(String(e.stderr ?? e.message ?? e).trim());
+    // Open each selected file as a NATIVE VS Code compare editor: left = other
+    // branch (read-only), right = live working-tree file (editable). This supports
+    // the built-in compareEditor.nextChange/previousChange shortcuts and the << / >>
+    // transfer arrows for applying changes. With a single changed file skip the picker.
+    const openOne = (f: ChangedFile): Promise<void> =>
+        openCompareWithWorktree(repo, leftRef, f.status, f.path, f.oldPath);
+
+    if (files.length === 1) {
+        await openOne(files[0]);
         return;
     }
 
-    const diffMap = parseUnifiedDiff(patch);
-    // Merge status info into the parsed map (status keyed by new path)
-    const files: CompareFile[] = nameStatus.map(cf => {
-        const parsed = diffMap.get(cf.path) ?? { status: cf.status, path: cf.path, oldPath: cf.oldPath, binary: false, hunks: [] };
-        parsed.status = cf.status;
-        if (cf.oldPath) { parsed.oldPath = cf.oldPath; }
-        return parsed;
+    const items = files.map(f => ({
+        label: (f.status === 'R' || f.status === 'C') && f.oldPath
+            ? `${f.oldPath} → ${f.path}`
+            : f.path,
+        description: f.status,
+        file: f,
+    }));
+    const picked = await vscode.window.showQuickPick(items, {
+        placeHolder: `Compare "${leftRef}" ↔ working tree: pick file(s) to diff (${files.length} changed)`,
+        canPickMany: true,
     });
-
-    const panel = vscode.window.createWebviewPanel(
-        'gitBranchCompare',
-        `Compare: ${leftRef} ↔ ${head}`,
-        vscode.ViewColumn.Active,
-        { enableScripts: true, retainContextWhenHidden: true }
-    );
-
-    panel.webview.html = buildCompareHtml(leftRef, head, files, panel.webview.cspSource);
-
-    panel.webview.onDidReceiveMessage(async (msg) => {
-        if (msg?.type === 'acceptFile') {
-            const p = String(msg.file ?? '');
-            if (!p) { return; }
-            await applyFileFromLeft(repo, leftRef, p);
-            await refreshFileHunks(repo, leftRef, p, panel, files);
-        } else if (msg?.type === 'acceptHunk') {
-            const p = String(msg.file ?? '');
-            const gIdx = Number(msg.index ?? -1);
-            if (!p || gIdx < 0) { return; }
-            // Convert the global hunk index (across all files) to a per-file index.
-            let base = 0;
-            let target: CompareFile | undefined;
-            let localIdx = -1;
-            for (const f of files) {
-                if (gIdx < base + f.hunks.length) { target = f; localIdx = gIdx - base; break; }
-                base += f.hunks.length;
-            }
-            if (!target || localIdx < 0) { return; }
-            await applyHunkFromLeft(repo, leftRef, target.path, localIdx, files);
-            await refreshFileHunks(repo, leftRef, target.path, panel, files);
-        }
-    });
-}
-
-async function applyFileFromLeft(repo: Repository, leftRef: string, filePath: string): Promise<void> {
-    const abs = path.join(repo.rootUri.fsPath, filePath);
-    try {
-        const { stdout } = await execFileAsync(getGitPath(), ['show', `${leftRef}:${filePath}`], { cwd: repo.rootUri.fsPath, maxBuffer: SHOW_MAX_BUFFER });
-        await fs.promises.mkdir(path.dirname(abs), { recursive: true });
-        await fs.promises.writeFile(abs, stdout, 'utf8');
-    } catch {
-        // left side has no such file → delete it from working tree
-        try { await fs.promises.unlink(abs); } catch { /* ignore */ }
-    }
-}
-
-async function applyHunkFromLeft(
-    repo: Repository,
-    leftRef: string,
-    filePath: string,
-    hunkIndex: number,
-    files: CompareFile[],
-): Promise<void> {
-    const file = files.find(f => f.path === filePath);
-    if (!file) { return; }
-    // Renames/copies: take the whole file from the left branch.
-    if (file.status === 'R' || file.status === 'C') {
-        await applyFileFromLeft(repo, leftRef, filePath);
-        return;
-    }
-    const hunk = file.hunks[hunkIndex];
-    if (!hunk) { return; }
-    const abs = path.join(repo.rootUri.fsPath, filePath);
-
-    const readUtf8 = async (p: string) => (await fs.promises.readFile(p, 'utf8'));
-    let rightContent: string;
-    try {
-        rightContent = await readUtf8(abs);
-    } catch {
-        rightContent = '';
-    }
-    let leftContent = '';
-    try {
-        const { stdout } = await execFileAsync(getGitPath(), ['show', `${leftRef}:${filePath}`], { cwd: repo.rootUri.fsPath, maxBuffer: SHOW_MAX_BUFFER });
-        leftContent = stdout;
-    } catch {
-        leftContent = '';
-    }
-
-    const rightLines = rightContent.split('\n');
-    const leftLines = leftContent.split('\n');
-
-    const rStart = hunk.rightStart - 1;
-    const rEnd = rStart + hunk.rightCount;
-    const lStart = hunk.leftStart - 1;
-    const lEnd = lStart + hunk.leftCount;
-
-    const newLines = [
-        ...rightLines.slice(0, rStart),
-        ...leftLines.slice(lStart, lEnd),
-        ...rightLines.slice(rEnd),
-    ];
-    const newContent = newLines.join('\n');
-
-    // Whole-file deletion (e.g. status D with the entire file removed)
-    if (newContent === '' && rightContent !== '') {
-        try { await fs.promises.unlink(abs); } catch { /* ignore */ }
-        return;
-    }
-    await fs.promises.mkdir(path.dirname(abs), { recursive: true });
-    await fs.promises.writeFile(abs, newContent, 'utf8');
-}
-
-async function refreshFileHunks(repo: Repository, leftRef: string, filePath: string, panel: vscode.WebviewPanel, files: CompareFile[]): Promise<void> {
-    try {
-        let patch = '';
-        try {
-            const { stdout } = await execFileAsync(getGitPath(), ['diff', '-M', '-U3', leftRef, '--', filePath], { cwd: repo.rootUri.fsPath, maxBuffer: SHOW_MAX_BUFFER });
-            patch = stdout;
-        } catch {
-            patch = '';
-        }
-        const map = parseUnifiedDiff(patch);
-        const parsed = map.get(filePath) ?? { status: 'M', path: filePath, binary: false, hunks: [] };
-        // Keep the extension-side model in sync so subsequent accepts use correct indices.
-        const f = files.find(x => x.path === filePath);
-        if (f) { f.hunks = parsed.hunks; f.binary = parsed.binary; }
-        panel.webview.postMessage({ type: 'fileUpdated', file: filePath, hunks: parsed.hunks, binary: parsed.binary });
-    } catch (e: any) {
-        vscode.window.showErrorMessage(String(e.stderr ?? e.message ?? e).trim());
+    if (!picked || picked.length === 0) { return; }
+    for (const p of picked) {
+        await openOne(p.file);
     }
 }
 
@@ -3025,22 +2949,20 @@ export function registerCommands(
                     view.webview.postMessage({ type: 'commitDiff', hash: msg.hash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
                 }
             } else if (msg?.type === 'openCommitDiffTab') {
-                // Commit diffs still open as an editor tab (double-click behaviour).
+                // Open each changed file as a NATIVE VS Code compare editor (vscode.diff)
+                // so the built-in compareEditor.nextChange/previousChange shortcuts
+                // (e.g. F7 / Shift+F7) can jump between diff hunks. A webview diff
+                // can't receive those keybindings. In file-scoped history only the
+                // tracked file opens.
                 try {
-                    const files = await getCommitDiff(repo, msg.hash, msg.parent, this.filePath);
-                    const diffPanel = vscode.window.createWebviewPanel(
-                        'gitBranchCommitDiff',
-                        `Commit: ${String(msg.display ?? msg.hash)}`,
-                        vscode.ViewColumn.Active,
-                        { enableScripts: true, retainContextWhenHidden: true }
-                    );
-                    diffPanel.webview.html = buildCommitDiffHtml(
-                        String(msg.display ?? msg.hash),
-                        String(msg.subject ?? ''),
-                        String(msg.parentDisplay ?? msg.parent ?? ''),
-                        files,
-                        diffPanel.webview.cspSource
-                    );
+                    const files = await getChangedFiles(repo, msg.hash, msg.parent, this.filePath);
+                    if (files.length === 0) {
+                        vscode.window.showInformationMessage('No file changes in this commit.');
+                    } else {
+                        for (const f of files) {
+                            await openCommitFileDiff(gitApi, repo, msg.hash, msg.parent, f.status, f.path, f.oldPath);
+                        }
+                    }
                 } catch (e: any) {
                     vscode.window.showErrorMessage('Failed to open commit diff: ' + String(e.stderr ?? e.message ?? e).trim());
                 }
