@@ -1811,15 +1811,16 @@ function buildCompareHtml(
   .hunk-head .accept:hover { background: var(--vscode-list-hoverBackground); }
   table.diff { border-collapse: collapse; width: 100%; table-layout: fixed; }
   table.diff td { padding: 0; vertical-align: top; width: 50%; }
+  .line { display: flex; align-items: stretch; }
   .gutter {
-    width: 48px; min-width: 48px; text-align: right; padding: 0 6px;
+    flex: 0 0 48px; width: 48px; min-width: 48px; text-align: right; padding: 0 6px;
     color: var(--vscode-descriptionForeground); user-select: none;
     border-right: 1px solid var(--vscode-panel-border);
     font-size: 11px;
   }
   .code {
-    padding: 0 8px; white-space: pre-wrap; word-break: break-all; tab-size: 4;
-    font-family: var(--vscode-editor-fontFamily, monospace);
+    flex: 1 1 auto; min-width: 0; padding: 0 8px; white-space: pre-wrap; word-break: break-all; tab-size: 4;
+    font-family: var(--vscode-editor-font-family, 'SF Mono', Menlo, Consolas, monospace);
     overflow-wrap: anywhere;
   }
   .col-left  { border-right: 1px solid var(--vscode-panel-border); }
@@ -1897,14 +1898,14 @@ function buildCompareHtml(
       const L = r.left, R = r.right;
       let leftTd, rightTd;
       if (L && R) {
-        leftTd  = '<td class="' + L.kind + '"><div class="gutter">' + L.no + '</div><div class="code">' + escapeHtml(L.text) + '</div></td>';
-        rightTd = '<td class="' + R.kind + '"><div class="gutter">' + R.no + '</div><div class="code">' + escapeHtml(R.text) + '</div></td>';
+        leftTd  = '<td class="' + L.kind + '"><div class="line"><div class="gutter">' + L.no + '</div><div class="code">' + escapeHtml(L.text) + '</div></div></td>';
+        rightTd = '<td class="' + R.kind + '"><div class="line"><div class="gutter">' + R.no + '</div><div class="code">' + escapeHtml(R.text) + '</div></div></td>';
       } else if (L) {
-        leftTd  = '<td class="' + L.kind + '"><div class="gutter">' + L.no + '</div><div class="code">' + escapeHtml(L.text) + '</div></td>';
-        rightTd = '<td class="empty"><div class="gutter"></div><div class="code"></div></td>';
+        leftTd  = '<td class="' + L.kind + '"><div class="line"><div class="gutter">' + L.no + '</div><div class="code">' + escapeHtml(L.text) + '</div></div></td>';
+        rightTd = '<td class="empty"><div class="line"><div class="gutter"></div><div class="code"></div></div></td>';
       } else {
-        leftTd  = '<td class="empty"><div class="gutter"></div><div class="code"></div></td>';
-        rightTd = '<td class="' + R.kind + '"><div class="gutter">' + R.no + '</div><div class="code">' + escapeHtml(R.text) + '</div></td>';
+        leftTd  = '<td class="empty"><div class="line"><div class="gutter"></div><div class="code"></div></div></td>';
+        rightTd = '<td class="' + R.kind + '"><div class="line"><div class="gutter">' + R.no + '</div><div class="code">' + escapeHtml(R.text) + '</div></div></td>';
       }
       return '<tr>' + leftTd + rightTd + '</tr>';
     }).join('');
