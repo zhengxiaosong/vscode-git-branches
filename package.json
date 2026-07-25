@@ -88,6 +88,7 @@
       { "command": "gitBranches.createBranch",   "title": "Create Branch", "icon": "$(add)" },
       { "command": "gitBranches.createTag",      "title": "Create Tag",  "icon": "$(add)" },
       { "command": "gitBranches.openHistory",    "title": "View History", "icon": "$(history)" },
+      { "command": "gitBranches.openFileHistory", "title": "View File History", "icon": "$(history)" },
       { "command": "gitBranches.hideRepository", "title": "Hide Repository" },
       { "command": "gitBranches.showHiddenRepository", "title": "Show Hidden Repository...", "icon": "$(eye)" },
       { "command": "gitBranches.showInBranchesView", "title": "Show in Git Branches" },
@@ -320,11 +321,23 @@
           "group": "9_visibility@1"
         }
       ],
+      "editor/context": [
+        {
+          "command": "gitBranches.openFileHistory",
+          "when": "resourceScheme == file && gitOpenRepositoryCount > 0",
+          "group": "9_gitbranches@1"
+        }
+      ],
       "explorer/context": [
         {
           "command": "gitBranches.showInBranchesView",
           "when": "explorerResourceIsFolder",
           "group": "5_gitbranches@1"
+        },
+        {
+          "command": "gitBranches.openFileHistory",
+          "when": "resourceScheme == file && !explorerResourceIsFolder && gitOpenRepositoryCount > 0",
+          "group": "5_gitbranches@2"
         }
       ]
     }

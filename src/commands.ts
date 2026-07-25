@@ -58,6 +58,19 @@ async function pickRepo(repos: Repository[]): Promise<Repository | undefined> {
     return picked?.repo;
 }
 
+// Finds the open repository that contains `uri`. For nested repos the deepest
+// (longest root) match wins. Case-folded to behave on case-insensitive systems.
+function findRepoForFile(repos: Repository[], uri: vscode.Uri): Repository | undefined {
+    const file = uri.fsPath.toLowerCase();
+    const matches = repos.filter(r => {
+        const root = r.rootUri.fsPath.toLowerCase();
+        return file === root || file.startsWith(root + path.sep);
+    });
+    if (matches.length === 0) { return undefined; }
+    matches.sort((a, b) => b.rootUri.fsPath.length - a.rootUri.fsPath.length);
+    return matches[0];
+}
+
 async function confirm(message: string, confirmLabel: string): Promise<boolean> {
     const result = await vscode.window.showWarningMessage(message, { modal: true }, confirmLabel);
     return result === confirmLabel;
@@ -141,11 +154,21 @@ function createLayoutState(): LayoutState {
     return { lanes: [], laneColors: [], nextColor: 0 };
 }
 
-function computeLayout(commits: CommitData[], state: LayoutState = createLayoutState()): RowLayout[] {
+function computeLayout(commits: CommitData[], state: LayoutState = createLayoutState(), flat = false): RowLayout[] {
     const lanes = state.lanes;
     const laneColors = state.laneColors;
 
     return commits.map(commit => {
+        // File-scoped history is a sparse commit set: a commit's parent is usually
+        // not among the listed commits, so the lane algorithm would reserve a lane
+        // for that missing parent and draw a vertical line that never converges.
+        // In flat mode we render each commit as a lone dot — no dangling edges.
+        if (flat) {
+            const color = laneColors[0] ?? GRAPH_COLORS[0];
+            if (!laneColors[0]) { laneColors[0] = color; }
+            return { col: 0, color, colColors: [color], topLanes: [null], botLanes: [null], firstParentConvergesTo: null, mergeParents: [] };
+        }
+
         // Find or allocate a lane for this commit
         let col = lanes.indexOf(commit.hash);
         if (col === -1) {
@@ -267,38 +290,34 @@ function parseNameStatusOutput(stdout: string): ChangedFile[] {
     return out;
 }
 
-async function getChangedFiles(repo: Repository, hash: string, parent: string | undefined): Promise<ChangedFile[]> {
+async function getChangedFiles(repo: Repository, hash: string, parent: string | undefined, filePath?: string): Promise<ChangedFile[]> {
     const left = parent && parent.length > 0 ? parent : EMPTY_TREE_SHA;
-    const { stdout } = await execFileAsync(
-        getGitPath(),
-        ['diff-tree', '--no-commit-id', '--name-status', '-r', '-M', left, hash],
-        { cwd: repo.rootUri.fsPath }
-    );
+    const args = ['diff-tree', '--no-commit-id', '--name-status', '-r', '-M', left, hash];
+    if (filePath) { args.push('--', filePath); }
+    const { stdout } = await execFileAsync(getGitPath(), args, { cwd: repo.rootUri.fsPath });
     return parseNameStatusOutput(stdout);
 }
 
 // Files differing between two arbitrary refs (used for range comparison: cmd+click in history).
-async function getChangedFilesBetween(repo: Repository, leftRef: string, rightRef: string): Promise<ChangedFile[]> {
-    const { stdout } = await execFileAsync(
-        getGitPath(),
-        ['diff', '--name-status', '-r', '-M', leftRef, rightRef],
-        { cwd: repo.rootUri.fsPath }
-    );
+async function getChangedFilesBetween(repo: Repository, leftRef: string, rightRef: string, filePath?: string): Promise<ChangedFile[]> {
+    const args = ['diff', '--name-status', '-r', '-M', leftRef, rightRef];
+    if (filePath) { args.push('--', filePath); }
+    const { stdout } = await execFileAsync(getGitPath(), args, { cwd: repo.rootUri.fsPath });
     return parseNameStatusOutput(stdout);
 }
 
 // Full side-by-side diff for a single commit (vs. its first parent), showing only
 // the changed hunks. Used by the history viewer's inline "double-click to diff" mode.
 // The left side is the parent (old) and the right side is the commit (latest code).
-async function getCommitDiff(repo: Repository, hash: string, parent: string | undefined): Promise<CompareFile[]> {
+// When `filePath` is given (file-scoped history) both the diff and the name-status
+// lookup are restricted to that single path.
+async function getCommitDiff(repo: Repository, hash: string, parent: string | undefined, filePath?: string): Promise<CompareFile[]> {
     const left = parent && parent.length > 0 ? parent : EMPTY_TREE_SHA;
-    const { stdout } = await execFileAsync(
-        getGitPath(),
-        ['diff', '-M', '-U3', left, hash],
-        { cwd: repo.rootUri.fsPath, maxBuffer: SHOW_MAX_BUFFER }
-    );
+    const args = ['diff', '-M', '-U3', left, hash];
+    if (filePath) { args.push('--', filePath); }
+    const { stdout } = await execFileAsync(getGitPath(), args, { cwd: repo.rootUri.fsPath, maxBuffer: SHOW_MAX_BUFFER });
     const map = parseUnifiedDiff(stdout);
-    const nameStatus = await getChangedFiles(repo, hash, parent);
+    const nameStatus = await getChangedFiles(repo, hash, parent, filePath);
     return nameStatus.map(cf => {
         const parsed = map.get(cf.path)
             ?? { status: cf.status, path: cf.path, oldPath: cf.oldPath, binary: false, hunks: [] };
@@ -568,6 +587,21 @@ function buildHistoryHtml(
 
   .toolbar-title { color: var(--vscode-descriptionForeground); }
   .toolbar-title > span { color: var(--vscode-foreground); }
+  .file-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    max-width: 320px; padding: 0 2px 0 8px; margin-left: 2px;
+    border-radius: 11px;
+    background: var(--vscode-badge-background, rgba(128,128,128,.18));
+    color: var(--vscode-badge-foreground, var(--vscode-foreground));
+    font-size: 11px; line-height: 20px;
+  }
+  .file-chip-pre { color: var(--vscode-descriptionForeground); }
+  .file-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-chip-clear {
+    border: none; background: transparent; cursor: pointer; color: inherit;
+    font-size: 14px; line-height: 1; padding: 2px 5px; border-radius: 8px; opacity: .65;
+  }
+  .file-chip-clear:hover { opacity: 1; background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,.25)); }
   .control-label {
     color: var(--vscode-descriptionForeground);
     font-weight: 500; font-size: 11px;
@@ -816,6 +850,10 @@ function buildHistoryHtml(
         return opts.join('\n      ');
       })()}
     </select>
+    ${filePath ? (() => {
+        const short = filePath.split('/').pop() || filePath;
+        return `<span class="file-chip" title="File-scoped history: ${escapeHtml(filePath)}"><span class="file-chip-pre">File</span><span class="file-chip-label">${escapeHtml(short)}</span><button type="button" class="file-chip-clear" id="clear-file" title="Show full branch history" aria-label="Clear file filter">×</button></span>`;
+    })() : ''}
     <input type="search" class="history-search" id="history-search" placeholder="Filter: subject / author / hash" autocomplete="off" spellcheck="false" />
     <div class="control-group control-group-right">
       <span class="control-label">Graph:</span>
@@ -1261,6 +1299,14 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
       const newScope = branchSelect.value;
       branchSelect.disabled = true;
       vscode.postMessage({ type: 'setScope', scope: newScope });
+    });
+  }
+
+  // File-scope chip — clear the file filter and return to full branch history.
+  const clearFileBtn = document.getElementById('clear-file');
+  if (clearFileBtn) {
+    clearFileBtn.addEventListener('click', () => {
+      vscode.postMessage({ type: 'clearFileScope' });
     });
   }
 
@@ -2941,7 +2987,7 @@ export function registerCommands(
                     this.fetchCommits(this.scope, 0, HistoryViewProvider.PAGE_SIZE),
                     this.listLocalBranches(),
                 ]);
-                const firstLayouts = computeLayout(first, this.layoutState);
+                const firstLayouts = computeLayout(first, this.layoutState, !!this.filePath);
                 this.bumpSvgWidth(firstLayouts);
                 this.loadedCount = first.length;
                 const hasMore = first.length === HistoryViewProvider.PAGE_SIZE;
@@ -2966,14 +3012,14 @@ export function registerCommands(
 
             if (msg?.type === 'selectCommit') {
                 try {
-                    const files = await getChangedFiles(repo, msg.hash, msg.parent);
+                    const files = await getChangedFiles(repo, msg.hash, msg.parent, this.filePath);
                     view.webview.postMessage({ type: 'files', hash: msg.hash, files });
                 } catch (e: any) {
                     view.webview.postMessage({ type: 'files', hash: msg.hash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
                 }
             } else if (msg?.type === 'selectCommitDiff') {
                 try {
-                    const files = await getCommitDiff(repo, msg.hash, msg.parent);
+                    const files = await getCommitDiff(repo, msg.hash, msg.parent, this.filePath);
                     view.webview.postMessage({ type: 'commitDiff', hash: msg.hash, files });
                 } catch (e: any) {
                     view.webview.postMessage({ type: 'commitDiff', hash: msg.hash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
@@ -2981,7 +3027,7 @@ export function registerCommands(
             } else if (msg?.type === 'openCommitDiffTab') {
                 // Commit diffs still open as an editor tab (double-click behaviour).
                 try {
-                    const files = await getCommitDiff(repo, msg.hash, msg.parent);
+                    const files = await getCommitDiff(repo, msg.hash, msg.parent, this.filePath);
                     const diffPanel = vscode.window.createWebviewPanel(
                         'gitBranchCommitDiff',
                         `Commit: ${String(msg.display ?? msg.hash)}`,
@@ -3000,7 +3046,7 @@ export function registerCommands(
                 }
             } else if (msg?.type === 'selectRange') {
                 try {
-                    const files = await getChangedFilesBetween(repo, msg.fromHash, msg.toHash);
+                    const files = await getChangedFilesBetween(repo, msg.fromHash, msg.toHash, this.filePath);
                     view.webview.postMessage({ type: 'rangeFiles', fromHash: msg.fromHash, toHash: msg.toHash, files });
                 } catch (e: any) {
                     view.webview.postMessage({ type: 'rangeFiles', fromHash: msg.fromHash, toHash: msg.toHash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
@@ -3014,7 +3060,7 @@ export function registerCommands(
             } else if (msg?.type === 'loadMore') {
                 try {
                     const next = await this.fetchCommits(this.scope, this.loadedCount, PAGE_SIZE);
-                    const nextLayouts = computeLayout(next, this.layoutState);
+                    const nextLayouts = computeLayout(next, this.layoutState, !!this.filePath);
                     this.bumpSvgWidth(nextLayouts);
                     this.loadedCount += next.length;
                     view.webview.postMessage({
@@ -3039,7 +3085,7 @@ export function registerCommands(
                     this.currentSvgWidth = LANE_W;
                     this.loadedCount = 0;
                     const page = await this.fetchCommits(this.scope, 0, PAGE_SIZE);
-                    const pageLayouts = computeLayout(page, this.layoutState);
+                    const pageLayouts = computeLayout(page, this.layoutState, !!this.filePath);
                     this.bumpSvgWidth(pageLayouts);
                     this.loadedCount = page.length;
                     view.webview.postMessage({
@@ -3073,6 +3119,9 @@ export function registerCommands(
                 const ref = (this.scope === ALL_SENTINEL ? this.fullRef : this.scope) || this.fullRef;
                 const fp = msg.filePath ?? msg.path;
                 if (fp) { await this.show(repo, ref, String(fp)); }
+            } else if (msg?.type === 'clearFileScope') {
+                // Drop the file filter; return to the full branch history.
+                await this.show(repo, this.fullRef, undefined);
             } else if (msg?.type === 'commitAction') {
                 await handleCommitAction(repo, msg);
             } else if (msg?.type === 'exportPatch') {
@@ -3098,6 +3147,31 @@ export function registerCommands(
     reg('gitBranches.openHistory', async (item?) => {
         if (!item) { return; }
         await historyView.show(item.repo, item.ref.name ?? '', undefined);
+    });
+
+    // Open the bottom-panel history scoped to a single file. Surfaced on the
+    // editor right-click menu (and the Explorer right-click menu). When invoked
+    // from a menu, VS Code passes the resource Uri as the argument; fall back to
+    // the active editor for command-palette use.
+    reg('gitBranches.openFileHistory', async (arg?: unknown) => {
+        const uri = (arg instanceof vscode.Uri ? arg : undefined)
+            ?? vscode.window.activeTextEditor?.document.uri;
+        if (!uri || uri.scheme !== 'file') {
+            vscode.window.showWarningMessage('Open a file on disk first to view its git history.');
+            return;
+        }
+        const repo = findRepoForFile(gitApi.repositories, uri);
+        if (!repo) {
+            vscode.window.showWarningMessage('This file is not inside an open git repository.');
+            return;
+        }
+        const rel = path.relative(repo.rootUri.fsPath, uri.fsPath).replace(/\\/g, '/');
+        if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+            vscode.window.showWarningMessage('This file is not inside an open git repository.');
+            return;
+        }
+        const ref = repo.state.HEAD?.name ?? 'HEAD';
+        await historyView.show(repo, ref, rel);
     });
 
     async function exportPatches(repo: Repository, hashes: string[]): Promise<void> {
