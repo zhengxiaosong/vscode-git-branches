@@ -16,7 +16,7 @@ import { execFileAsync, getChangedFiles, getChangedFilesBetween, getChangedFiles
 import { CommitData, LANE_W, RowLayout, computeLayout, createLayoutState, renderCommitRows } from './graph';
 import { HistoryUiState, buildHistoryHtml, errorHistoryHtml, placeholderHistoryHtml, readHistoryUiState, writeHistoryUiState } from './historyHtml';
 import { openCommitFileDiff, openRangeFileDiff, openCompareWithWorktree } from './commitFileProvider';
-import { exportPatches, handleCommitAction } from './commitActions';
+import { exportPatches, exportWorktreePatch, handleCommitAction } from './commitActions';
 
 export const HISTORY_VIEW_TYPE = 'gitBranches.historyView';
 
@@ -296,6 +296,11 @@ export class HistoryViewProvider implements vscode.WebviewViewProvider {
         } else if (msg?.type === 'exportPatch') {
             const hashes = Array.isArray(msg.hashes) ? msg.hashes.map(String).filter(Boolean) : [];
             await exportPatches(repo, hashes);
+        } else if (msg?.type === 'exportWorktreePatch') {
+            // Export the diff between the selected commit and the live working tree
+            // (the same comparison shown in the bottom panel in worktree mode).
+            const hash = String(msg.hash ?? '');
+            if (hash) { await exportWorktreePatch(repo, hash); }
         } else if (msg?.type === 'copyHashes') {
             const hashes = Array.isArray(msg.hashes) ? msg.hashes.map(String).filter(Boolean) : [];
             if (hashes.length > 0) {

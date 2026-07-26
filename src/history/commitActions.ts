@@ -61,6 +61,42 @@ export async function exportPatches(repo: Repository, hashes: string[]): Promise
     });
 }
 
+/**
+ * Export the diff between a commit and the live working tree (unstaged changes)
+ * as a single `.patch` file — the same comparison surfaced in the history
+ * view's "Compare with working tree" mode.
+ */
+export async function exportWorktreePatch(repo: Repository, hash: string): Promise<void> {
+    const shortHash = hash.substring(0, 8);
+    const target = await vscode.window.showSaveDialog({
+        saveLabel: 'Export patch',
+        title: `Export working-tree diff vs ${shortHash} into one patch`,
+        defaultUri: vscode.Uri.joinPath(repo.rootUri, `${shortHash}-worktree.patch`),
+        filters: { 'Patch files': ['patch'], 'All files': ['*'] },
+    });
+    if (!target) { return; }
+    const outFile = target.fsPath;
+
+    await withProgress(`Exporting working-tree diff vs ${shortHash}...`, async () => {
+        const { stdout } = await execFileAsync(
+            getGitPath(),
+            ['diff', hash],
+            { cwd: repo.rootUri.fsPath, maxBuffer: 64 * 1024 * 1024 }
+        );
+        await fs.promises.writeFile(outFile, stdout, 'utf8');
+
+        const choice = await vscode.window.showInformationMessage(
+            `Exported working-tree diff vs ${shortHash} into ${path.basename(outFile)}`,
+            'Open File', 'Reveal'
+        );
+        if (choice === 'Open File') {
+            await vscode.window.showTextDocument(vscode.Uri.file(outFile));
+        } else if (choice === 'Reveal') {
+            await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(outFile));
+        }
+    });
+}
+
 export async function handleCommitAction(repo: Repository, msg: any): Promise<void> {
     const hash = String(msg.hash ?? '');
     if (!hash) { return; }

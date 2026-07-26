@@ -351,6 +351,21 @@ export function buildHistoryHtml(
     cursor: default;
   }
 
+  /* Export patch button on the Files Changed title bar */
+  .export-patch-btn {
+    margin-left: 8px;
+    background: var(--vscode-button-secondaryBackground, transparent);
+    color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+    border: 1px solid var(--vscode-panel-border);
+    padding: 2px 10px; border-radius: 3px;
+    font-size: 11px; line-height: 18px; font-weight: 500;
+    cursor: pointer; font-family: inherit;
+  }
+  .export-patch-btn:hover:not(:disabled) {
+    background: var(--vscode-button-secondaryHoverBackground, var(--vscode-list-hoverBackground));
+  }
+  .export-patch-btn:disabled { opacity: 0.45; cursor: default; }
+
   /* ---- Inline side-by-side commit diff (double-click a commit) ---- */
   .inline-diff .file { border-bottom: 8px solid var(--vscode-panel-border, #333); }
   .inline-diff .file-head {
@@ -460,6 +475,7 @@ export function buildHistoryHtml(
   <div class="files-toolbar">
     <span>Files Changed</span>
     <span class="commit-info" id="commit-info"></span>
+    <button type="button" class="export-patch-btn" id="export-patch" title="Export patch of the selected commit(s)" disabled>导出 Patch</button>
     <div class="view-toggle" id="view-toggle">
       <button type="button" data-view="list" class="active">文件</button>
       <button type="button" data-view="diff">新标签</button>
@@ -641,6 +657,7 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
       currentParent = null;
       infoEl.textContent = '';
       filesEl.innerHTML = '<div class="files-empty">Select a commit to view its changed files.</div>';
+      refreshExportButton();
       return;
     }
     if (sel.length === 1) {
@@ -662,6 +679,7 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
       } else {
         vscode.postMessage({ type: 'selectCommit', hash: currentHash, parent: currentParent });
       }
+      refreshExportButton();
       return;
     }
     // Multi-selection: show diff between the oldest and the newest selected commit.
@@ -679,6 +697,7 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
       sel.length + ' commits selected — diff between oldest and newest';
     filesEl.innerHTML = '<div class="files-empty">Loading…</div>';
     vscode.postMessage({ type: 'selectRange', fromHash: rangeFrom, toHash: rangeTo });
+    refreshExportButton();
   }
 
   commitsEl.addEventListener('click', (e) => {
@@ -731,6 +750,7 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
     currentDisplay = row.dataset.display;
     currentSubject = row.dataset.subject;
     infoEl.innerHTML = '<span class="hash">' + escapeHtml(currentDisplay) + '</span><span class="subject" title="' + escapeHtml(currentSubject) + '">' + escapeHtml(currentSubject) + '</span>';
+    refreshExportButton();
     // Open the commit diff in its own tab instead of inline in this panel.
     vscode.postMessage({ type: 'openCommitDiffTab', hash: currentHash, parent: currentParent, display: currentDisplay, subject: currentSubject });
   });
@@ -756,6 +776,28 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
         if (!currentHash || rangeMode) { return; }
         // Open the commit diff in its own tab instead of inline in this panel.
         vscode.postMessage({ type: 'openCommitDiffTab', hash: currentHash, parent: currentParent, display: currentDisplay, subject: currentSubject });
+      }
+    });
+  }
+
+  // Export Patch button on the Files Changed title bar.
+  const exportPatchBtn = document.getElementById('export-patch');
+  function refreshExportButton() {
+    if (exportPatchBtn) {
+      exportPatchBtn.disabled = !(currentHash || (rangeMode && rangeFrom && rangeTo));
+    }
+  }
+  if (exportPatchBtn) {
+    exportPatchBtn.addEventListener('click', () => {
+      if (rangeMode && rangeFrom && rangeTo) {
+        vscode.postMessage({ type: 'exportPatch', hashes: [rangeFrom, rangeTo] });
+      } else if (currentHash) {
+        if (compareWorktree) {
+          // Working-tree comparison: export the diff between the commit and the live working tree.
+          vscode.postMessage({ type: 'exportWorktreePatch', hash: currentHash });
+        } else {
+          vscode.postMessage({ type: 'exportPatch', hashes: [currentHash] });
+        }
       }
     });
   }
@@ -857,6 +899,7 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
       currentParent = null;
       compareWorktree = false;
       clearSelection();
+      refreshExportButton();
       infoEl.textContent = '';
       filesEl.innerHTML = '<div class="files-empty">Select a commit to view its changed files.</div>';
       if (m.svgWidth && graphTh) {
