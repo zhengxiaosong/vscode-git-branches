@@ -74,8 +74,6 @@
       { "command": "gitBranches.checkoutRemote",        "title": "Checkout to Local Branch" },
       { "command": "gitBranches.pull",                  "title": "Fetch" },
       { "command": "gitBranches.pullIntoCurrent",       "title": "Pull into Current Branch..." },
-      { "command": "gitBranches.compareWithCurrent",    "title": "Compare with Current" },
-      { "command": "gitBranches.compareWithDifftool",   "title": "Compare with Current (Difftool)" },
       { "command": "gitBranches.createPatch",           "title": "Create Patch" },
       { "command": "gitBranches.deleteRemote",          "title": "Delete Remote Branch" },
       { "command": "gitBranches.checkoutTag",           "title": "Checkout Tag" },
@@ -200,16 +198,6 @@
           "group": "1_checkout@2"
         },
         {
-          "command": "gitBranches.compareWithCurrent",
-          "when": "view == gitBranches.branches && viewItem == localBranch",
-          "group": "1_checkout@3"
-        },
-        {
-          "command": "gitBranches.compareWithDifftool",
-          "when": "view == gitBranches.branches && viewItem == localBranch",
-          "group": "1_checkout@4"
-        },
-        {
           "command": "gitBranches.update",
           "when": "view == gitBranches.branches && viewItem == localBranch",
           "group": "2_integrate@1"
@@ -269,16 +257,6 @@
           "command": "gitBranches.checkoutRemote",
           "when": "view == gitBranches.branches && viewItem == remoteBranch",
           "group": "1_checkout@1"
-        },
-        {
-          "command": "gitBranches.compareWithCurrent",
-          "when": "view == gitBranches.branches && viewItem == remoteBranch",
-          "group": "1_checkout@2"
-        },
-        {
-          "command": "gitBranches.compareWithDifftool",
-          "when": "view == gitBranches.branches && viewItem == remoteBranch",
-          "group": "1_checkout@3"
         },
         {
           "command": "gitBranches.pullIntoCurrent",

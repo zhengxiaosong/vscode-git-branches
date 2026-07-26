@@ -30,7 +30,6 @@ Displays local and remote branches together in a single tree, grouped by scope:
 |--------|-------------|
 | Checkout | Switch to this branch |
 | Create Branch from Here | Create and checkout a new branch from this one |
-| Compare with Current | Open a diff between this branch and the current branch |
 | Create Patch | Generate a patch of the current code vs this branch (working tree or committed), then save to a `.patch` file or copy to clipboard |
 | Apply Patch | Apply a `.patch` / `.diff` file (or clipboard) to the working tree, or as a commit via `git am` |
 | Merge into Current | Merge with strategy picker: **Merge** (commit), **Squash and Merge**, or **No Fast-Forward** |
@@ -49,7 +48,6 @@ Displays local and remote branches together in a single tree, grouped by scope:
 | Action | Description |
 |--------|-------------|
 | Checkout (Create Tracking Branch) | Create a local tracking branch |
-| Compare with Current | Open a diff between this remote branch and the current branch |
 | Pull into Current Branch... | Pull this remote branch into the current branch with strategy picker (merge / rebase / squash) |
 | Fetch | Fetch the latest state of this branch |
 | Cherry-pick Tip Commit | Cherry-pick the latest commit |
@@ -119,6 +117,8 @@ The current branch uses live data from VS Code's git state (same source as the s
 ### History viewer
 
 Selecting **View History** on any branch opens a built-in webview with a two-pane layout: a paginated commit table on top and a "files changed" panel at the bottom.
+
+**Compare a commit with the working tree:** right-click any commit in the top list and choose **Compare with working tree**. The changed files load in the bottom panel (the commit row is tagged `↔ 工作区`); clicking any file opens a native diff with the commit's version on the left and your live editable working file on the right — so you can apply the commit's changes onto the working tree using the built-in `<<` / `>>` transfer arrows.
 
 #### Layout
 

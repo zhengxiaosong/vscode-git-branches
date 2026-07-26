@@ -7,12 +7,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { spawn } from 'child_process';
 import { Branch } from '../gitApi';
 import type { RegisterCtx } from './context';
 import { confirm, triggerRefresh, withProgress } from '../shared/ui';
 import { execFileAsync, getGitPath, parseRemoteBranch, runGit, SHOW_MAX_BUFFER } from '../git/gitClient';
-import { openComparePanel } from './compare';
 
 export function registerBranches(ctx: RegisterCtx): void {
     const { reg } = ctx;
@@ -239,54 +237,6 @@ export function registerBranches(ctx: RegisterCtx): void {
                 item.repo.deleteBranch(item.ref.name!, true)
             );
         }
-    });
-
-    reg('gitBranches.compareWithCurrent', async (item?) => {
-        if (!item) { return; }
-        const head = item.repo.state.HEAD?.name;
-        if (!head) {
-            vscode.window.showErrorMessage('No current branch.');
-            return;
-        }
-        if (!item.ref.name) {
-            vscode.window.showErrorMessage('Selected ref has no name.');
-            return;
-        }
-        await openComparePanel(item.repo, item);
-    });
-
-    reg('gitBranches.compareWithDifftool', async (item?) => {
-        if (!item) { return; }
-        const head = item.repo.state.HEAD?.name;
-        if (!head) {
-            vscode.window.showErrorMessage('No current branch.');
-            return;
-        }
-        if (!item.ref.name) {
-            vscode.window.showErrorMessage('Selected ref has no name.');
-            return;
-        }
-        const otherRef = item.ref.name;
-        const cwd = item.repo.rootUri.fsPath;
-        const git = getGitPath();
-        // Launch detached so the configured external difftool runs in the user's session.
-        const child = spawn(git, ['difftool', '-d', otherRef], {
-            cwd,
-            detached: true,
-            stdio: ['ignore', 'ignore', 'pipe'],
-        });
-        let err = '';
-        child.stderr?.on('data', d => { err += d.toString(); });
-        child.on('error', (e: NodeJS.ErrnoException) => {
-            vscode.window.showErrorMessage(String(e.message));
-        });
-        child.on('exit', code => {
-            if (code !== 0) {
-                vscode.window.showErrorMessage(`git difftool 比较 "${otherRef}" 与当前分支 "${head}" 失败（退出码 ${code}）。${err.trim()}`);
-            }
-        });
-        child.unref();
-        vscode.window.showInformationMessage(`已调用 git difftool 比较 "${otherRef}" 与当前分支 "${head}"。`);
     });
 
     reg('gitBranches.createPatch', async (item?) => {

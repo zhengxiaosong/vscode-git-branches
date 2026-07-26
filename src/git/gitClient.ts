@@ -108,6 +108,19 @@ export async function getChangedFilesBetween(repo: Repository, leftRef: string, 
     return parseNameStatusOutput(stdout);
 }
 
+/**
+ * Files that differ between `hash` and the current working tree (unstaged
+ * changes). Used by the history view's "Compare with working tree" action so
+ * the bottom file panel lists the actual working-tree comparison, not the
+ * commit's own changes vs. its parent.
+ */
+export async function getChangedFilesVsWorktree(repo: Repository, hash: string, filePath?: string): Promise<ChangedFile[]> {
+    const args = ['diff', '--name-status', '-M', hash];
+    if (filePath) { args.push('--', filePath); }
+    const { stdout } = await execFileAsync(getGitPath(), args, { cwd: repo.rootUri.fsPath });
+    return parseNameStatusOutput(stdout);
+}
+
 export interface CompareHunk {
     leftStart: number;
     leftCount: number;

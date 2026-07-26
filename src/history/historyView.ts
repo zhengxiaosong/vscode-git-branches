@@ -12,10 +12,10 @@ import { GitApi, Repository } from '../gitApi';
 import type { BranchItem } from '../branchTreeProvider';
 import { findRepoForFile } from '../shared/ui';
 
-import { execFileAsync, getChangedFiles, getChangedFilesBetween, getCommitDiff, getGitPath } from '../git/gitClient';
+import { execFileAsync, getChangedFiles, getChangedFilesBetween, getChangedFilesVsWorktree, getCommitDiff, getGitPath } from '../git/gitClient';
 import { CommitData, LANE_W, RowLayout, computeLayout, createLayoutState, renderCommitRows } from './graph';
 import { HistoryUiState, buildHistoryHtml, errorHistoryHtml, placeholderHistoryHtml, readHistoryUiState, writeHistoryUiState } from './historyHtml';
-import { openCommitFileDiff, openRangeFileDiff } from './commitFileProvider';
+import { openCommitFileDiff, openRangeFileDiff, openCompareWithWorktree } from './commitFileProvider';
 import { exportPatches, handleCommitAction } from './commitActions';
 
 export const HISTORY_VIEW_TYPE = 'gitBranches.historyView';
@@ -173,6 +173,16 @@ export class HistoryViewProvider implements vscode.WebviewViewProvider {
             } catch (e: any) {
                 view.webview.postMessage({ type: 'files', hash: msg.hash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
             }
+        } else if (msg?.type === 'selectCommitWorktree') {
+            // "Compare with working tree": list the files that actually differ
+            // between the commit and the live working tree (git diff <hash>),
+            // so the bottom panel reflects the working-tree comparison.
+            try {
+                const files = await getChangedFilesVsWorktree(repo, msg.hash, this.filePath);
+                view.webview.postMessage({ type: 'files', hash: msg.hash, files });
+            } catch (e: any) {
+                view.webview.postMessage({ type: 'files', hash: msg.hash, files: [], error: String(e.stderr ?? e.message ?? e).trim() });
+            }
         } else if (msg?.type === 'selectCommitDiff') {
             try {
                 const files = await getCommitDiff(repo, msg.hash, msg.parent, this.filePath);
@@ -208,6 +218,11 @@ export class HistoryViewProvider implements vscode.WebviewViewProvider {
         } else if (msg?.type === 'openFile') {
             if (msg.fromHash && msg.toHash) {
                 await openRangeFileDiff(repo, msg.fromHash, msg.toHash, msg.status, msg.path, msg.oldPath);
+            } else if (msg.compareWorktree) {
+                // "Compare with working tree" from the commit context menu: diff the
+                // selected commit's version (left, read-only) against the live editable
+                // working file (right) so changes can be applied via << / >>.
+                await openCompareWithWorktree(repo, msg.hash, msg.status, msg.path, msg.oldPath);
             } else {
                 await openCommitFileDiff(this.gitApi, repo, msg.hash, msg.parent, msg.status, msg.path, msg.oldPath);
             }

@@ -477,6 +477,7 @@ export function buildHistoryHtml(
   <div class="item" data-action="createBranch">Create branch from here…</div>
   <div class="item" data-action="cherryPick">Cherry-pick</div>
   <div class="item" data-action="revert">Revert</div>
+  <div class="item" data-action="compareWorktree">Compare with working tree</div>
   <div class="sep"></div>
   <div class="item" data-action="resetSoft">Reset (soft) to here</div>
   <div class="item danger" data-action="resetHard">Reset (hard) to here</div>
@@ -518,6 +519,7 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
   let currentDisplay = null;
   let currentSubject = null;
   let viewMode = 'list'; // 'list' (file picker) | 'diff' (inline side-by-side)
+  let compareWorktree = false; // when true, file clicks diff the commit against the live working tree
 
   function escapeHtml(s) {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -647,10 +649,19 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
       currentParent = row.dataset.parent || '';
       currentDisplay = row.dataset.display;
       currentSubject = row.dataset.subject;
-      infoEl.innerHTML = '<span class="hash">' + escapeHtml(row.dataset.display) + '</span><span class="subject" title="' + escapeHtml(row.dataset.subject) + '">' + escapeHtml(row.dataset.subject) + '</span>';
+      let info = '<span class="hash">' + escapeHtml(row.dataset.display) + '</span><span class="subject" title="' + escapeHtml(row.dataset.subject) + '">' + escapeHtml(row.dataset.subject) + '</span>';
+      if (compareWorktree) {
+        info += ' <span style="color:var(--vscode-charts-blue,#56b6c2);font-weight:600;">↔ 工作区</span>';
+      }
+      infoEl.innerHTML = info;
       setViewMode('list');
       filesEl.innerHTML = '<div class="files-empty">Loading…</div>';
-      vscode.postMessage({ type: 'selectCommit', hash: currentHash, parent: currentParent });
+      if (compareWorktree) {
+        // List the files that differ between this commit and the working tree.
+        vscode.postMessage({ type: 'selectCommitWorktree', hash: currentHash });
+      } else {
+        vscode.postMessage({ type: 'selectCommit', hash: currentHash, parent: currentParent });
+      }
       return;
     }
     // Multi-selection: show diff between the oldest and the newest selected commit.
@@ -673,6 +684,7 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
   commitsEl.addEventListener('click', (e) => {
     const row = e.target.closest('tr.commit-row');
     if (!row) { return; }
+    compareWorktree = false;
     const ctrl = e.metaKey || e.ctrlKey;
     const shift = e.shiftKey;
 
@@ -709,6 +721,7 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
   commitsEl.addEventListener('dblclick', (e) => {
     const row = e.target.closest('tr.commit-row');
     if (!row) { return; }
+    compareWorktree = false;
     clearSelection();
     row.classList.add('selected');
     anchorRow = row;
@@ -733,7 +746,11 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
         setViewMode('list');
         if (currentHash && !rangeMode) {
           filesEl.innerHTML = '<div class="files-empty">Loading…</div>';
-          vscode.postMessage({ type: 'selectCommit', hash: currentHash, parent: currentParent });
+          if (compareWorktree) {
+            vscode.postMessage({ type: 'selectCommitWorktree', hash: currentHash });
+          } else {
+            vscode.postMessage({ type: 'selectCommit', hash: currentHash, parent: currentParent });
+          }
         }
       } else if (mode === 'diff') {
         if (!currentHash || rangeMode) { return; }
@@ -763,6 +780,7 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
         status: row.dataset.status,
         path: row.dataset.path,
         oldPath: row.dataset.old || undefined,
+        compareWorktree: compareWorktree,
       });
     }
   });
@@ -837,6 +855,7 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
       anchorRow = null;
       currentHash = null;
       currentParent = null;
+      compareWorktree = false;
       clearSelection();
       infoEl.textContent = '';
       filesEl.innerHTML = '<div class="files-empty">Select a commit to view its changed files.</div>';
@@ -1015,12 +1034,19 @@ window.__initialGraphPos = ${JSON.stringify(ui.graphPos ?? 'left')};
   commitCtxMenu.addEventListener('click', (e) => {
     const item = e.target.closest('.item');
     if (!item || !ctxTarget || ctxTarget.kind !== 'commit') { return; }
-    if (item.dataset.action === 'exportPatch') {
+    const action = item.dataset.action;
+    if (action === 'exportPatch') {
       vscode.postMessage({ type: 'exportPatch', hashes: [ctxTarget.hash] });
+    } else if (action === 'compareWorktree') {
+      // Enter working-tree compare mode for this commit: the changed files load
+      // in the bottom panel (like a normal selection) and, when clicked, diff
+      // against the live working tree instead of the commit's parent.
+      compareWorktree = true;
+      updateDetailsFromSelection();
     } else {
       vscode.postMessage({
         type: 'commitAction',
-        action: item.dataset.action,
+        action: action,
         hash: ctxTarget.hash,
         parent: ctxTarget.parent,
         subject: ctxTarget.subject,
