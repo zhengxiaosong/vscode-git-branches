@@ -27,7 +27,7 @@ export function registerGlobal(ctx: RegisterCtx): void {
         });
     }));
 
-    context.subscriptions.push(vscode.commands.registerCommand('gitBranches.updateAllBranches', async () => {
+    context.subscriptions.push(vscode.commands.registerCommand('gitBranches.updateAll', async () => {
         const repos = gitApi.repositories;
         if (repos.length === 0) { return; }
         const ok = await confirm(
