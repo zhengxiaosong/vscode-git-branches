@@ -27,6 +27,20 @@ export function registerTags(ctx: RegisterCtx): void {
         );
     });
 
+    reg('gitBranches.checkoutTagToBranch', async (item?) => {
+        if (!item) { return; }
+        const tagName = item.ref.name!;
+        const branchName = await vscode.window.showInputBox({
+            prompt: `Create and checkout a local branch from tag "${tagName}"`,
+            value: tagName,
+            validateInput: v => v.trim() ? undefined : 'Branch name cannot be empty',
+        });
+        if (!branchName) { return; }
+        await withProgress(`Checking out tag ${tagName} as branch ${branchName.trim()}...`, () =>
+            item.repo.createBranch(branchName.trim(), true, tagName)
+        );
+    });
+
     reg('gitBranches.pushTag', async (item?) => {
         if (!item) { return; }
         const remotes = item.repo.state.remotes;

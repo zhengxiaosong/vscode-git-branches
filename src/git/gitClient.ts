@@ -2,7 +2,7 @@
 //
 // This module is the foundation of the commands feature set: it wraps the git
 // binary, parses `git diff`-style output into typed records, and exposes a few
-// small read-only queries (changed files, commit diff, stash list). Everything
+// small read-only queries (changed files, commit diff). Everything
 // here has no dependency on the rest of the command modules.
 
 import { execFile } from 'child_process';
@@ -218,10 +218,4 @@ export async function getCommitDiff(repo: Repository, hash: string, parent: stri
         if (cf.oldPath) { parsed.oldPath = cf.oldPath; }
         return parsed;
     });
-}
-
-/** List current stashes as `{ label, index }` (index mirrors `git stash` positional refs). */
-export async function getStashList(repo: Repository): Promise<{ label: string; index: number }[]> {
-    const { stdout } = await execFileAsync(getGitPath(), ['stash', 'list', '--format=%gd: %s'], { cwd: repo.rootUri.fsPath });
-    return stdout.trim().split('\n').filter(Boolean).map((line, i) => ({ label: line, index: i }));
 }

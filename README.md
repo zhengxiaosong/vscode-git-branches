@@ -31,6 +31,8 @@ Displays local and remote branches together in a single tree, grouped by scope:
 | Checkout | Switch to this branch |
 | Create Branch from Here | Create and checkout a new branch from this one |
 | Compare with Current | Open a diff between this branch and the current branch |
+| Create Patch | Generate a patch of the current code vs this branch (working tree or committed), then save to a `.patch` file or copy to clipboard |
+| Apply Patch | Apply a `.patch` / `.diff` file (or clipboard) to the working tree, or as a commit via `git am` |
 | Merge into Current | Merge with strategy picker: **Merge** (commit), **Squash and Merge**, or **No Fast-Forward** |
 | Rebase onto This Branch | Rebase current branch onto this one |
 | Checkout and Rebase onto Current | Switch to this branch and rebase it onto the (previously) current branch |
@@ -51,6 +53,7 @@ Displays local and remote branches together in a single tree, grouped by scope:
 | Pull into Current Branch... | Pull this remote branch into the current branch with strategy picker (merge / rebase / squash) |
 | Fetch | Fetch the latest state of this branch |
 | Cherry-pick Tip Commit | Cherry-pick the latest commit |
+| Create Patch | Generate a patch of the current code vs this remote branch (working tree or committed), then save to a `.patch` file or copy to clipboard |
 | Delete Remote Branch | Delete on the remote (offers prune if already gone) |
 | View History | Open the built-in history viewer |
 
@@ -59,10 +62,6 @@ Displays local and remote branches together in a single tree, grouped by scope:
 | Action | Description |
 |--------|-------------|
 | Create Branch | Create a new branch from current HEAD |
-| Stash Changes | Stash uncommitted changes (includes untracked) |
-| Pop Stash | Pop the latest stash |
-| Apply Stash... | Pick and apply a stash |
-| Drop Stash... | Pick and drop a stash |
 
 #### Remote group actions (right-click on "Remote" or a remote name)
 
@@ -87,6 +86,7 @@ Sync status is fetched in the background after the view opens; remote unreachabl
 | Action | Description |
 |--------|-------------|
 | Checkout Tag | Checkout in detached HEAD mode |
+| Checkout to Local Branch | Create and checkout a local branch from this tag (prompts for branch name, defaults to the tag name) |
 | Push Tag | Push to a remote |
 | Delete Tag | Delete locally |
 
@@ -310,7 +310,7 @@ Press `F5` in VS Code to launch an Extension Development Host.
 
 ## How It Works
 
-This extension delegates git operations to the built-in `vscode.git` extension API (v1) wherever possible (`checkout`, `merge`, `push`, `pull`, `fetch`, `createBranch`, `deleteBranch`, `getBranches`, `getRefs`). Operations not exposed by the public API — rebase, cherry-pick, rename, stash, delete remote branch, tag manipulation, `--squash` / `--no-ff` merge strategies, `for-each-ref`, `ls-remote`, paged `git log`, `git show` for diff content — are executed via `child_process.execFile` using the binary at `git.path`.
+This extension delegates git operations to the built-in `vscode.git` extension API (v1) wherever possible (`checkout`, `merge`, `push`, `pull`, `fetch`, `createBranch`, `deleteBranch`, `getBranches`, `getRefs`). Operations not exposed by the public API — rebase, cherry-pick, rename, delete remote branch, tag manipulation, `--squash` / `--no-ff` merge strategies, `for-each-ref`, `ls-remote`, paged `git log`, `git show` for diff content — are executed via `child_process.execFile` using the binary at `git.path`.
 
 After each operation the built-in git extension is notified via `git.refresh` so its internal state stays in sync.
 

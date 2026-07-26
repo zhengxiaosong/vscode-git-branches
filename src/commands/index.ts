@@ -13,7 +13,6 @@ import { CommitFileContentProvider, COMMIT_FILE_SCHEME } from '../history/commit
 import { setRefresh } from '../shared/ui';
 import { registerBranches } from './branches';
 import { registerTags } from './tags';
-import { registerStash } from './stash';
 import { registerGlobal } from './global';
 import { registerHistoryView } from '../history/historyView';
 
@@ -38,7 +37,6 @@ export function registerCommands(
 
     registerBranches({ context, gitApi, hiddenRepos, reg });
     registerTags({ context, gitApi, hiddenRepos, reg });
-    registerStash({ context, gitApi, hiddenRepos, reg });
     registerGlobal({ context, gitApi, hiddenRepos, reg });
     registerHistoryView(context, gitApi);
 }

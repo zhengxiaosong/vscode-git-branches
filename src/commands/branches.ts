@@ -4,12 +4,14 @@
 // the shared `reg` helper. Git I/O goes through `../git/gitClient`; user prompts
 // through `../shared/ui`.
 
+import * as fs from 'fs';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { spawn } from 'child_process';
 import { Branch } from '../gitApi';
 import type { RegisterCtx } from './context';
 import { confirm, triggerRefresh, withProgress } from '../shared/ui';
-import { execFileAsync, getGitPath, parseRemoteBranch, runGit } from '../git/gitClient';
+import { execFileAsync, getGitPath, parseRemoteBranch, runGit, SHOW_MAX_BUFFER } from '../git/gitClient';
 import { openComparePanel } from './compare';
 
 export function registerBranches(ctx: RegisterCtx): void {
@@ -285,6 +287,85 @@ export function registerBranches(ctx: RegisterCtx): void {
         });
         child.unref();
         vscode.window.showInformationMessage(`已调用 git difftool 比较 "${otherRef}" 与当前分支 "${head}"。`);
+    });
+
+    reg('gitBranches.createPatch', async (item?) => {
+        if (!item) { return; }
+        const baseBranch = item.ref.name;
+        if (!baseBranch) {
+            vscode.window.showErrorMessage('所选分支没有名称。');
+            return;
+        }
+        const currentBranch = item.repo.state.HEAD?.name;
+
+        // Pick the diff scope: the working tree (local current code, incl. uncommitted)
+        // vs the base branch, or just the committed changes (HEAD vs base).
+        const scope = await vscode.window.showQuickPick(
+            [
+                {
+                    label: '工作区改动（含未提交）',
+                    description: 'git diff <branch> — 当前工作区代码相对该分支的全部差异',
+                    value: 'worktree' as const,
+                },
+                {
+                    label: '仅已提交改动',
+                    description: 'git diff <branch> HEAD — 当前分支已提交内容相对该分支的差异',
+                    value: 'committed' as const,
+                },
+            ],
+            { placeHolder: `生成补丁的范围（基准分支：${baseBranch}）` }
+        );
+        if (!scope) { return; }
+
+        const args = scope.value === 'committed'
+            ? ['diff', '-M', '-U3', baseBranch, 'HEAD']
+            : ['diff', '-M', '-U3', baseBranch];
+
+        let patch: string;
+        try {
+            const { stdout } = await execFileAsync(getGitPath(), args, {
+                cwd: item.repo.rootUri.fsPath,
+                maxBuffer: SHOW_MAX_BUFFER,
+            });
+            patch = stdout;
+        } catch (e: any) {
+            vscode.window.showErrorMessage(String(e.stderr ?? e.message ?? e).trim());
+            return;
+        }
+        if (!patch.trim()) {
+            vscode.window.showInformationMessage(`"${baseBranch}" 与当前代码没有差异，未生成补丁。`);
+            return;
+        }
+
+        const dest = await vscode.window.showQuickPick(
+            [
+                { label: '保存到文件并打开', description: '写入 .patch 文件并在编辑器中打开' },
+                { label: '复制到剪贴板', description: '将补丁内容复制到剪贴板' },
+            ],
+            { placeHolder: '生成补丁后如何输出？' }
+        );
+        if (!dest) { return; }
+
+        if (dest.label.startsWith('复制到')) {
+            await vscode.env.clipboard.writeText(patch);
+            vscode.window.showInformationMessage('补丁内容已复制到剪贴板。');
+            return;
+        }
+
+        // Save to a .patch file (relative paths resolve against the repo root).
+        const root = item.repo.rootUri.fsPath;
+        const defaultName = `${(currentBranch ?? 'worktree')}-vs-${baseBranch}.patch`.replace(/[\\/:*?"<>|]/g, '_');
+        const input = await vscode.window.showInputBox({
+            prompt: '补丁文件保存路径（仓库根目录下的文件名或绝对路径）',
+            value: path.join(root, defaultName),
+            validateInput: v => v.trim() ? undefined : '路径不能为空',
+        });
+        if (!input) { return; }
+        const targetPath = path.isAbsolute(input) ? input : path.join(root, input);
+        await fs.promises.writeFile(targetPath, patch, 'utf8');
+        const doc = await vscode.workspace.openTextDocument(targetPath);
+        await vscode.window.showTextDocument(doc);
+        vscode.window.showInformationMessage(`补丁已保存：${targetPath}`);
     });
 
     // ---- Remote branch commands ----
